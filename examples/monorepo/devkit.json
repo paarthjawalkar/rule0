@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.0",
+  "repo_name": "web-platform",
+  "github_repo": "acme/web-platform",
+  "venv_candidates": ["backend/.venv", ".venv"],
+  "rule0": {
+    "scan_dirs": ["backend/app", "backend/pipeline", "scripts"],
+    "strict_src_dirs": ["backend/app"],
+    "watch_paths": [
+      "backend/app",
+      "backend/pipeline",
+      "frontend/src",
+      "scripts",
+      "deploy",
+      "AGENTS.md",
+      ".agents",
+      "docs/agents"
+    ],
+    "skip_dirs": [
+      ".git",
+      "__pycache__",
+      "node_modules",
+      ".venv",
+      ".pytest_cache",
+      ".next",
+      "data",
+      "models"
+    ],
+    "agents_md_max_bytes": 24000,
+    "check_broad_except": true,
+    "check_data_swallowers": true,
+    "check_auto_defaults": true,
+    "check_private_imports": true,
+    "check_hardcoded_paths_in_src": true,
+    "check_inline_vocab_in_diff": true,
+    "inline_vocab_min_items": 12,
+    "enforce_pr_integration_guard": true,
+    "enforce_dependabot_gate": true,
+    "use_ast_cache": true,
+    "extra_checks_module": "scripts/rule0_repo_checks.py",
+    "mutating_release_patterns": [
+      "\\bwork_queue\\.py\\s+complete\\b",
+      "\\brelease_cli\\s+(?:validate|publish)\\b"
+    ],
+    "full_sweep_patterns": [
+      "\\brelease_cli\\s+(?:validate|publish)\\b"
+    ]
+  },
+  "queue": {
+    "area_labels": {
+      "area:api": ["backend/app/**"],
+      "area:pipeline": ["backend/pipeline/**"],
+      "area:frontend": ["frontend/**"],
+      "area:deploy": ["deploy/**"],
+      "area:dx-tooling": ["scripts/**", ".github/**", ".agents/**"]
+    },
+    "seam_files": [
+      ".github/workflows/ci.yml",
+      "backend/app/models/schemas.py"
+    ],
+    "needed_context_choices": ["local_data", "search_cluster", "cloud_infra", "gpu", "decision"],
+    "bootstrap_commands": {
+      "backend": "./scripts/dev.sh bootstrap --backend-only",
+      "frontend": "./scripts/dev.sh bootstrap --frontend-only",
+      "full": "./scripts/dev.sh bootstrap"
+    },
+    "integration_branch": "integrate/train",
+    "drift_cap_prs": 15
+  },
+  "train": {
+    "base_branch": "integrate/train",
+    "drift_cap_prs": 15,
+    "compileall_targets": ["backend", "scripts", "tests"],
+    "pytest_extra_args": ["-m", "not requires_integration"],
+    "pytest_env": {
+      "APP_ENV": "test",
+      "AWS_EC2_METADATA_DISABLED": "true"
+    },
+    "xdist_workers": 2
+  },
+  "worktree": {
+    "protected_branches": ["main"],
+    "reparse_unlink_relpaths": ["data/dev/media"],
+    "build_purge_relpaths": ["frontend/.next", "frontend/node_modules"],
+    "pre_clean_command": ["{python}", "-m", "backend.pipeline.dev_sandbox", "clean"],
+    "harness_state_dir": "~/.gemini/antigravity",
+    "env_summary_keys": ["APP_ENV", "PORT", "FRONTEND_PORT"],
+    "bootstrap_hint_posix": "Run './scripts/dev.sh init --profile sample' when a dev sandbox is needed.",
+    "bootstrap_hint_windows": "Run '.\\scripts\\dev.ps1 init --profile sample' when a dev sandbox is needed."
+  },
+  "ledger": {
+    "default_ledger_relpath": "data/eval/benchmark/experiment_ledger.jsonl",
+    "default_markdown_relpath": "docs/BENCHMARK_HISTORY.md",
+    "vault_root_env_var": "APP_CHECKPOINT_VAULT_ROOT",
+    "mlflow_uri_env_var": "APP_MLFLOW_TRACKING_URI",
+    "provenance_watch_paths": ["backend", "scripts", "frontend"]
+  }
+}

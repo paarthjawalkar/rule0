@@ -1,0 +1,45 @@
+---
+name: rule0-diff-audit
+description: Cold-context adversarial Rule 0 diff audit and deterministic AST invariant gate before finishing code edits, committing, merging, or cutting a release.
+---
+
+# Rule 0 Adversarial Diff Audit (`rule0-diff-audit`)
+
+Run this 3-step audit whenever production code or agent governance files changed and before wrapping up, committing, pushing, or merging.
+
+## Step 1 — Deterministic AST & Diff Guards
+
+Run against the target repository root:
+
+```bash
+python3 <devkit>/core/rule0_guard.py --repo-root . --check
+python3 <devkit>/core/rule0_guard.py --repo-root . --check-diff
+```
+
+*(Pass `--no-cache` before merging/pushing to `main` or cutting a release; pass `--base-ref origin/integrate/train` when branching off a rolling integration train.)* Confirm exit code `0` and `0` violations.
+
+## Step 2 — Zero-Backstory Cold-Context Diff Review
+
+Because the authoring context develops sunk-cost bias, perform a cold review (using your harness's read-only subagent, a fresh review session, or an independent review pass) supplying **only**:
+- Repository `AGENTS.md` + `standards/RULE0.md`
+- Active diff and untracked files (`git status -sb`, `git diff <base>...HEAD`, `git diff`)
+
+Audit specifically for:
+1. Safety, supervisor, pipeline, or schema bypasses and fail-open error handlers
+2. Hardcoded local-machine paths or test/ID literals in production code
+3. Unannotated broad `except Exception:` / bare `except:`, silent data-corruption swallowers, `="auto"` downgrades, or unjustified `# rule0-ok:` boundary comments
+4. Cross-module private (`_`) imports or leftover backwards-compatibility shims
+5. Weakened test assertions or mocks hiding failures
+6. Repo-specific invariants declared in the project's `AGENTS.md` / `.agents/devkit.json`
+
+Classify every finding and act immediately without asking `"should I fix or log this?"`:
+- **`FIX_NOW`:** Fix every diff-introduced violation/fallback/shim AND any unambiguous `XS` pre-existing fallback in touched files right now, update callers/tests, and re-run Step 1.
+- **`LOG_ISSUE`:** File a properly labeled GitHub issue for out-of-scope pre-existing fallbacks causing real safety, user, data, security, or cost harm.
+- **`ASK_USER` (rare):** Surface under `### 🚨 Rule 0 Mandatory Fallback Flagging` only on genuine product/safety/UX trade-offs (`needs-decision` or explicit `"do the workaround"`).
+
+## Step 3 — Stamp the Audited Diff Hash
+
+```bash
+python3 <devkit>/core/rule0_guard.py --repo-root . --stamp-diff
+```
+*(Pass `--artifact-dir "<ArtifactDir>"` when your harness uses an artifact directory.)*

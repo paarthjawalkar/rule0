@@ -1,0 +1,36 @@
+---
+name: work-queue
+description: Manage a GitHub Issues work queue with `area:*` + target-file overlap locking, Worktrain DAG ordering, remote sandbox Stop-and-Flag Draft PR handoffs, and local promotion.
+---
+
+# GitHub Issues Work Queue & Remote Handoff (`work-queue`)
+
+Harness-agnostic workflow for coordinating local workstations and stateless remote cloud workers (Devin, Antigravity Cloud, Codex Cloud, CI workers) through GitHub Issues and `.agents/devkit.json`.
+
+## 1. Local Triage & Queueing
+
+1. Check active branches and open issues before filing so work never overlaps in-flight local edits.
+2. Label every issue with:
+   - **Lane:** `greenlit:cloud` (fully verifiable in remote sandbox), `greenlit:cloud-draft` (implement + unit tests remotely, hand off via Draft PR for local verification), `greenlit:local` (requires local datasets/GPU/sim), `needs-decision`, `needs-design-and-approval`, or `blocked`.
+   - **Subsystem(s):** Canonical `area:*` labels from `.agents/devkit.json` (`queue.area_labels`).
+   - **Effort:** T-shirt size (`XS`/`S`/`M`/`L`/`XL`).
+   - **Scope:** Explicit `## Target Files` list + Rule 0 Pre-Edit Fail-Closed & Deletions Contract.
+
+## 2. Executing a Task in a Stateless Remote Sandbox
+
+1. Verify the claimed issue carries `greenlit:cloud` or `greenlit:cloud-draft`, is not `blocked`, and has zero target-file overlap with active `in-progress:*` / `pr-open:*` issues.
+2. Run the minimal scoped bootstrap defined in `.agents/devkit.json` (`queue.bootstrap_commands`).
+3. Create an isolated feature branch off `origin/main` (or `origin/integrate/train` when a rolling train is active).
+4. Implement cleanly following `standards/RULE0.md`, run unit tests + `core/rule0_guard.py --check --check-diff` + `rule0-diff-audit`.
+5. Push the branch and open an `area:*`-labeled PR (`Closes #<N>` + clickable URL) — stopping strictly before merging to `main` or deploying.
+
+## 3. Mandatory Stop-and-Flag Handoff (Missing Local Context)
+
+If a remote worker hits missing local datasets, hardware, GPUs, simulators, live services, or an unvetted design trade-off:
+1. **STOP immediately** — never fabricate data, weaken assertions, or work around the gap.
+2. Run all unit + Rule 0 checks that *can* run in the sandbox, commit & push the WIP branch.
+3. Open a **Draft PR** (`Refs #<N>`), label the issue `needs-local-context`, and post the exact missing requirement plus a concrete local validation plan.
+
+## 4. Local Validation & Promotion
+
+After validating a Draft handoff PR against local hardware/data/integration tests, push any fixups, mark the PR ready for review, convert `Refs #<N>` → `Closes #<N>`, strip `needs-local-context`, and route the PR into `pr-integration-train`.

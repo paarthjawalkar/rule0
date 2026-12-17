@@ -1,0 +1,75 @@
+"""Unit tests for core.worktree_cleanup fail-closed audit, symlink safety, and teardown."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from core.worktree_cleanup import apply_cleanup, collect_audit, safe_remove_tree
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+class TestWorktreeCleanup(unittest.TestCase):
+    def test_safe_remove_tree_never_recurses_into_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            external = root / "external_mirror"
+            external.mkdir()
+            sentinel = external / "keep.txt"
+            sentinel.write_text("precious", encoding="utf-8")
+
+            orphan = root / "orphan_wt"
+            (orphan / "data" / "dev").mkdir(parents=True)
+            (orphan / "data" / "dev" / "media").symlink_to(external, target_is_directory=True)
+            (orphan / ".env.local").write_text("PORT=8001\n", encoding="utf-8")
+
+            safe_remove_tree(orphan)
+            self.assertFalse(orphan.exists())
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "precious")
+
+    def test_audit_and_apply_removes_merged_clean_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            primary = base / "repo"
+            primary.mkdir()
+            _git(primary, "init", "-b", "main")
+            _git(primary, "config", "user.email", "t@e.com")
+            _git(primary, "config", "user.name", "T")
+            (primary / "a.txt").write_text("1\n", encoding="utf-8")
+            _git(primary, "add", "-A")
+            _git(primary, "commit", "-m", "init")
+
+            wt_root = base / "repo_worktrees"
+            wt_root.mkdir()
+            merged_wt = wt_root / "merged-feat"
+            unmerged_wt = wt_root / "unmerged-feat"
+            empty_orphan = wt_root / "empty-orphan"
+            empty_orphan.mkdir()
+
+            _git(primary, "worktree", "add", str(merged_wt), "-b", "feat/merged", "main")
+            _git(primary, "worktree", "add", str(unmerged_wt), "-b", "feat/unmerged", "main")
+            (unmerged_wt / "b.txt").write_text("2\n", encoding="utf-8")
+            _git(unmerged_wt, "add", "-A")
+            _git(unmerged_wt, "commit", "-m", "wip")
+
+            audit = collect_audit(primary, orphan_roots=[wt_root], merge_target="main")
+            self.assertEqual(len(audit["safe_merged_clean"]), 1)
+            self.assertEqual(len(audit["unmerged"]), 1)
+            self.assertEqual(len(audit["orphan_empty"]), 1)
+
+            res = apply_cleanup(primary, audit, run_gc=False)
+            self.assertEqual(res["errors"], [])
+            self.assertFalse(merged_wt.exists())
+            self.assertTrue(unmerged_wt.exists())
+            self.assertFalse(empty_orphan.exists())
+            self.assertIn("feat/merged", res["deleted_branches"])
+
+
+if __name__ == "__main__":
+    unittest.main()

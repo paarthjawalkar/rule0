@@ -1,0 +1,633 @@
+"""Fail-closed per-repository configuration loader for `.agents/devkit.json` / `.devkit.json`.
+
+Pure Python standard library (`0s` startup in hooks, Git hooks, CI, and remote sandboxes).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+CONFIG_CANDIDATE_RELPATHS: Tuple[str, ...] = (
+    ".agents/devkit.json",
+    ".devkit.json",
+)
+
+DEFAULT_SKIP_DIRS: Tuple[str, ...] = (
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    ".local_env",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".next",
+    "dist",
+    "build",
+    "data",
+    "experiments",
+    "models",
+)
+
+DEFAULT_AUTO_PARAM_NAMES: Tuple[str, ...] = (
+    "mode",
+    "device",
+    "backend",
+    "provider",
+    "source",
+    "engine",
+    "platform",
+    "profile",
+    "arch",
+)
+
+DEFAULT_DATA_CORRUPTION_EXCEPTIONS: Tuple[str, ...] = (
+    "JSONDecodeError",
+    "json.JSONDecodeError",
+    "sqlite3.Error",
+    "struct.error",
+    "zlib.error",
+)
+
+DEFAULT_WATCH_PATHS: Tuple[str, ...] = (
+    "src",
+    "scripts",
+    "backend",
+    "frontend/src",
+    "core",
+    "AGENTS.md",
+    ".agents",
+    "docs/agents",
+)
+
+DEFAULT_VENV_CANDIDATES: Tuple[str, ...] = (
+    ".venv",
+    ".local_env/venv",
+    "backend/.venv",
+)
+
+
+class DevkitConfigError(ValueError):
+    """Raised fail-closed when a repository's devkit configuration is invalid or unreadable."""
+
+
+def _require_str(raw: Any, field_name: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(raw, str):
+        raise DevkitConfigError(f"Config field {field_name!r} must be a string, got {type(raw).__name__}")
+    val = raw.strip()
+    if not allow_empty and not val:
+        raise DevkitConfigError(f"Config field {field_name!r} must be a non-empty string")
+    return val
+
+
+def _require_bool(raw: Any, field_name: str) -> bool:
+    if not isinstance(raw, bool):
+        raise DevkitConfigError(f"Config field {field_name!r} must be a boolean, got {type(raw).__name__}")
+    return raw
+
+
+def _require_int(raw: Any, field_name: str, *, minimum: int = 1) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise DevkitConfigError(f"Config field {field_name!r} must be an integer, got {type(raw).__name__}")
+    if raw < minimum:
+        raise DevkitConfigError(f"Config field {field_name!r} must be >= {minimum}, got {raw}")
+    return raw
+
+
+def _require_str_tuple(raw: Any, field_name: str) -> Tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
+        raise DevkitConfigError(f"Config field {field_name!r} must be a list of non-empty strings")
+    return tuple(item.strip() for item in raw)
+
+
+def _require_mapping(raw: Any, field_name: str) -> Mapping[str, Any]:
+    if not isinstance(raw, dict):
+        raise DevkitConfigError(f"Config field {field_name!r} must be a JSON object, got {type(raw).__name__}")
+    return raw
+
+
+@dataclass(frozen=True)
+class Rule0Config:
+    """Declarative Rule 0 AST/diff/hook policy for a single repository."""
+
+    scan_dirs: Tuple[str, ...] = ("src", "scripts")
+    strict_src_dirs: Tuple[str, ...] = ("src",)
+    watch_paths: Tuple[str, ...] = DEFAULT_WATCH_PATHS
+    skip_dirs: Tuple[str, ...] = DEFAULT_SKIP_DIRS
+    agents_md_max_bytes: int = 24000
+    auto_param_names: Tuple[str, ...] = DEFAULT_AUTO_PARAM_NAMES
+    data_corruption_exceptions: Tuple[str, ...] = DEFAULT_DATA_CORRUPTION_EXCEPTIONS
+    check_broad_except: bool = True
+    check_data_swallowers: bool = True
+    check_auto_defaults: bool = True
+    check_private_imports: bool = True
+    check_hardcoded_paths_in_src: bool = True
+    check_inline_vocab_in_diff: bool = False
+    inline_vocab_min_items: int = 12
+    enforce_pr_integration_guard: bool = True
+    enforce_dependabot_gate: bool = True
+    use_ast_cache: bool = True
+    extra_checks_module: Optional[str] = None
+    required_governance_files: Tuple[str, ...] = ()
+    mutating_release_patterns: Tuple[str, ...] = ()
+    full_sweep_patterns: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class QueueConfig:
+    """Declarative GitHub Issues queue / subsystem isolation metadata."""
+
+    area_labels: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    seam_files: Tuple[str, ...] = ()
+    needed_context_choices: Tuple[str, ...] = ("local_data", "gpu", "cloud_infra", "decision")
+    bootstrap_commands: Dict[str, str] = field(default_factory=dict)
+    integration_branch: str = "integrate/train"
+    drift_cap_prs: int = 15
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """Declarative rolling integration train (`train_sweep.py`) settings."""
+
+    base_branch: str = "integrate/train"
+    drift_cap_prs: int = 15
+    compileall_targets: Tuple[str, ...] = ("src", "scripts")
+    pytest_extra_args: Tuple[str, ...] = ()
+    pytest_env: Dict[str, str] = field(default_factory=dict)
+    xdist_workers: int = 0
+    rule0_guard_script: Optional[str] = None
+    work_queue_script: Optional[str] = None
+    extra_validation_commands: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorktreeConfig:
+    """Declarative worktree teardown & session bootstrap settings."""
+
+    protected_branches: Tuple[str, ...] = ("main",)
+    safe_sandbox_entries: Tuple[str, ...] = ("data", ".pytest_cache", ".env.local", "__pycache__")
+    sandbox_marker_paths: Tuple[str, ...] = (".env.local", "data/dev")
+    reparse_unlink_relpaths: Tuple[str, ...] = ()
+    build_purge_relpaths: Tuple[str, ...] = ()
+    pre_clean_command: Optional[Tuple[str, ...]] = None
+    extra_orphan_roots: Tuple[str, ...] = ()
+    harness_state_dir: Optional[str] = None
+    env_summary_keys: Tuple[str, ...] = ()
+    bootstrap_hint_posix: str = ""
+    bootstrap_hint_windows: str = ""
+    remote_sandbox_env_marker: Optional[str] = None
+    remote_sandbox_escalation_note: str = ""
+
+
+@dataclass(frozen=True)
+class LedgerConfig:
+    """Declarative experiment ledger defaults."""
+
+    default_ledger_relpath: str = "experiments/ledger.jsonl"
+    default_markdown_relpath: str = "experiments/LEDGER.md"
+    vault_root_env_var: str = "DEVKIT_CHECKPOINT_VAULT_ROOT"
+    mlflow_uri_env_var: str = "DEVKIT_MLFLOW_TRACKING_URI"
+    provenance_watch_paths: Tuple[str, ...] = ("src", "scripts", "backend")
+
+
+@dataclass(frozen=True)
+class DevkitConfig:
+    """Top-level parsed repository configuration."""
+
+    schema_version: str = "1.0"
+    repo_name: str = ""
+    github_repo: str = ""
+    venv_candidates: Tuple[str, ...] = DEFAULT_VENV_CANDIDATES
+    rule0: Rule0Config = field(default_factory=Rule0Config)
+    queue: QueueConfig = field(default_factory=QueueConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+    worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
+    ledger: LedgerConfig = field(default_factory=LedgerConfig)
+    config_path: Optional[Path] = None
+
+
+_KNOWN_TOP_KEYS = frozenset(
+    {"schema_version", "repo_name", "github_repo", "venv_candidates", "rule0", "queue", "train", "worktree", "ledger"}
+)
+_KNOWN_RULE0_KEYS = frozenset(
+    {
+        "scan_dirs",
+        "strict_src_dirs",
+        "watch_paths",
+        "skip_dirs",
+        "agents_md_max_bytes",
+        "auto_param_names",
+        "data_corruption_exceptions",
+        "check_broad_except",
+        "check_data_swallowers",
+        "check_auto_defaults",
+        "check_private_imports",
+        "check_hardcoded_paths_in_src",
+        "check_inline_vocab_in_diff",
+        "inline_vocab_min_items",
+        "enforce_pr_integration_guard",
+        "enforce_dependabot_gate",
+        "use_ast_cache",
+        "extra_checks_module",
+        "required_governance_files",
+        "mutating_release_patterns",
+        "full_sweep_patterns",
+    }
+)
+_KNOWN_QUEUE_KEYS = frozenset(
+    {
+        "area_labels",
+        "seam_files",
+        "needed_context_choices",
+        "bootstrap_commands",
+        "integration_branch",
+        "drift_cap_prs",
+    }
+)
+_KNOWN_TRAIN_KEYS = frozenset(
+    {
+        "base_branch",
+        "drift_cap_prs",
+        "compileall_targets",
+        "pytest_extra_args",
+        "pytest_env",
+        "xdist_workers",
+        "rule0_guard_script",
+        "work_queue_script",
+        "extra_validation_commands",
+    }
+)
+_KNOWN_WORKTREE_KEYS = frozenset(
+    {
+        "protected_branches",
+        "safe_sandbox_entries",
+        "sandbox_marker_paths",
+        "reparse_unlink_relpaths",
+        "build_purge_relpaths",
+        "pre_clean_command",
+        "extra_orphan_roots",
+        "harness_state_dir",
+        "env_summary_keys",
+        "bootstrap_hint_posix",
+        "bootstrap_hint_windows",
+        "remote_sandbox_env_marker",
+        "remote_sandbox_escalation_note",
+    }
+)
+_KNOWN_LEDGER_KEYS = frozenset(
+    {
+        "default_ledger_relpath",
+        "default_markdown_relpath",
+        "vault_root_env_var",
+        "mlflow_uri_env_var",
+        "provenance_watch_paths",
+    }
+)
+
+
+def _reject_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str], section: str) -> None:
+    unknown = sorted(set(raw.keys()) - allowed)
+    if unknown:
+        raise DevkitConfigError(f"Unknown key(s) in {section}: {unknown}")
+
+
+def find_devkit_config_path(repo_root: Path) -> Optional[Path]:
+    """Return the first existing config manifest under ``repo_root``, or None."""
+    root = Path(repo_root).resolve()
+    for rel in CONFIG_CANDIDATE_RELPATHS:
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
+    _reject_unknown_keys(raw, _KNOWN_RULE0_KEYS, "rule0")
+    defaults = Rule0Config()
+    extra_mod = raw.get("extra_checks_module")
+    if extra_mod is not None:
+        extra_mod = _require_str(extra_mod, "rule0.extra_checks_module")
+    return Rule0Config(
+        scan_dirs=_require_str_tuple(raw["scan_dirs"], "rule0.scan_dirs")
+        if "scan_dirs" in raw
+        else defaults.scan_dirs,
+        strict_src_dirs=_require_str_tuple(raw["strict_src_dirs"], "rule0.strict_src_dirs")
+        if "strict_src_dirs" in raw
+        else defaults.strict_src_dirs,
+        watch_paths=_require_str_tuple(raw["watch_paths"], "rule0.watch_paths")
+        if "watch_paths" in raw
+        else defaults.watch_paths,
+        skip_dirs=_require_str_tuple(raw["skip_dirs"], "rule0.skip_dirs")
+        if "skip_dirs" in raw
+        else defaults.skip_dirs,
+        agents_md_max_bytes=_require_int(raw["agents_md_max_bytes"], "rule0.agents_md_max_bytes", minimum=1024)
+        if "agents_md_max_bytes" in raw
+        else defaults.agents_md_max_bytes,
+        auto_param_names=_require_str_tuple(raw["auto_param_names"], "rule0.auto_param_names")
+        if "auto_param_names" in raw
+        else defaults.auto_param_names,
+        data_corruption_exceptions=_require_str_tuple(
+            raw["data_corruption_exceptions"], "rule0.data_corruption_exceptions"
+        )
+        if "data_corruption_exceptions" in raw
+        else defaults.data_corruption_exceptions,
+        check_broad_except=_require_bool(raw["check_broad_except"], "rule0.check_broad_except")
+        if "check_broad_except" in raw
+        else defaults.check_broad_except,
+        check_data_swallowers=_require_bool(raw["check_data_swallowers"], "rule0.check_data_swallowers")
+        if "check_data_swallowers" in raw
+        else defaults.check_data_swallowers,
+        check_auto_defaults=_require_bool(raw["check_auto_defaults"], "rule0.check_auto_defaults")
+        if "check_auto_defaults" in raw
+        else defaults.check_auto_defaults,
+        check_private_imports=_require_bool(raw["check_private_imports"], "rule0.check_private_imports")
+        if "check_private_imports" in raw
+        else defaults.check_private_imports,
+        check_hardcoded_paths_in_src=_require_bool(
+            raw["check_hardcoded_paths_in_src"], "rule0.check_hardcoded_paths_in_src"
+        )
+        if "check_hardcoded_paths_in_src" in raw
+        else defaults.check_hardcoded_paths_in_src,
+        check_inline_vocab_in_diff=_require_bool(
+            raw["check_inline_vocab_in_diff"], "rule0.check_inline_vocab_in_diff"
+        )
+        if "check_inline_vocab_in_diff" in raw
+        else defaults.check_inline_vocab_in_diff,
+        inline_vocab_min_items=_require_int(raw["inline_vocab_min_items"], "rule0.inline_vocab_min_items", minimum=2)
+        if "inline_vocab_min_items" in raw
+        else defaults.inline_vocab_min_items,
+        enforce_pr_integration_guard=_require_bool(
+            raw["enforce_pr_integration_guard"], "rule0.enforce_pr_integration_guard"
+        )
+        if "enforce_pr_integration_guard" in raw
+        else defaults.enforce_pr_integration_guard,
+        enforce_dependabot_gate=_require_bool(raw["enforce_dependabot_gate"], "rule0.enforce_dependabot_gate")
+        if "enforce_dependabot_gate" in raw
+        else defaults.enforce_dependabot_gate,
+        use_ast_cache=_require_bool(raw["use_ast_cache"], "rule0.use_ast_cache")
+        if "use_ast_cache" in raw
+        else defaults.use_ast_cache,
+        extra_checks_module=extra_mod,
+        required_governance_files=_require_str_tuple(
+            raw["required_governance_files"], "rule0.required_governance_files"
+        )
+        if "required_governance_files" in raw
+        else defaults.required_governance_files,
+        mutating_release_patterns=_require_str_tuple(
+            raw["mutating_release_patterns"], "rule0.mutating_release_patterns"
+        )
+        if "mutating_release_patterns" in raw
+        else defaults.mutating_release_patterns,
+        full_sweep_patterns=_require_str_tuple(raw["full_sweep_patterns"], "rule0.full_sweep_patterns")
+        if "full_sweep_patterns" in raw
+        else defaults.full_sweep_patterns,
+    )
+
+
+def _parse_queue_section(raw: Mapping[str, Any]) -> QueueConfig:
+    _reject_unknown_keys(raw, _KNOWN_QUEUE_KEYS, "queue")
+    defaults = QueueConfig()
+    area_labels: Dict[str, Tuple[str, ...]] = {}
+    if "area_labels" in raw:
+        raw_areas = _require_mapping(raw["area_labels"], "queue.area_labels")
+        for label, globs in raw_areas.items():
+            label_s = _require_str(label, "queue.area_labels key")
+            area_labels[label_s] = _require_str_tuple(globs, f"queue.area_labels[{label_s!r}]")
+    bootstrap_commands: Dict[str, str] = {}
+    if "bootstrap_commands" in raw:
+        raw_boot = _require_mapping(raw["bootstrap_commands"], "queue.bootstrap_commands")
+        for k, v in raw_boot.items():
+            bootstrap_commands[_require_str(k, "queue.bootstrap_commands key")] = _require_str(
+                v, f"queue.bootstrap_commands[{k!r}]"
+            )
+    return QueueConfig(
+        area_labels=area_labels,
+        seam_files=_require_str_tuple(raw["seam_files"], "queue.seam_files")
+        if "seam_files" in raw
+        else defaults.seam_files,
+        needed_context_choices=_require_str_tuple(raw["needed_context_choices"], "queue.needed_context_choices")
+        if "needed_context_choices" in raw
+        else defaults.needed_context_choices,
+        bootstrap_commands=bootstrap_commands,
+        integration_branch=_require_str(raw["integration_branch"], "queue.integration_branch")
+        if "integration_branch" in raw
+        else defaults.integration_branch,
+        drift_cap_prs=_require_int(raw["drift_cap_prs"], "queue.drift_cap_prs", minimum=1)
+        if "drift_cap_prs" in raw
+        else defaults.drift_cap_prs,
+    )
+
+
+def _parse_train_section(raw: Mapping[str, Any]) -> TrainConfig:
+    _reject_unknown_keys(raw, _KNOWN_TRAIN_KEYS, "train")
+    defaults = TrainConfig()
+    pytest_env: Dict[str, str] = {}
+    if "pytest_env" in raw:
+        raw_env = _require_mapping(raw["pytest_env"], "train.pytest_env")
+        for k, v in raw_env.items():
+            pytest_env[_require_str(k, "train.pytest_env key")] = _require_str(
+                v, f"train.pytest_env[{k!r}]", allow_empty=True
+            )
+    rule0_script = raw.get("rule0_guard_script")
+    if rule0_script is not None:
+        rule0_script = _require_str(rule0_script, "train.rule0_guard_script")
+    queue_script = raw.get("work_queue_script")
+    if queue_script is not None:
+        queue_script = _require_str(queue_script, "train.work_queue_script")
+    return TrainConfig(
+        base_branch=_require_str(raw["base_branch"], "train.base_branch")
+        if "base_branch" in raw
+        else defaults.base_branch,
+        drift_cap_prs=_require_int(raw["drift_cap_prs"], "train.drift_cap_prs", minimum=1)
+        if "drift_cap_prs" in raw
+        else defaults.drift_cap_prs,
+        compileall_targets=_require_str_tuple(raw["compileall_targets"], "train.compileall_targets")
+        if "compileall_targets" in raw
+        else defaults.compileall_targets,
+        pytest_extra_args=_require_str_tuple(raw["pytest_extra_args"], "train.pytest_extra_args")
+        if "pytest_extra_args" in raw
+        else defaults.pytest_extra_args,
+        pytest_env=pytest_env,
+        xdist_workers=_require_int(raw["xdist_workers"], "train.xdist_workers", minimum=0)
+        if "xdist_workers" in raw
+        else defaults.xdist_workers,
+        rule0_guard_script=rule0_script,
+        work_queue_script=queue_script,
+        extra_validation_commands=_require_str_tuple(
+            raw["extra_validation_commands"], "train.extra_validation_commands"
+        )
+        if "extra_validation_commands" in raw
+        else defaults.extra_validation_commands,
+    )
+
+
+def _parse_worktree_section(raw: Mapping[str, Any]) -> WorktreeConfig:
+    _reject_unknown_keys(raw, _KNOWN_WORKTREE_KEYS, "worktree")
+    defaults = WorktreeConfig()
+    pre_clean = raw.get("pre_clean_command")
+    if pre_clean is not None:
+        pre_clean = _require_str_tuple(pre_clean, "worktree.pre_clean_command")
+    state_dir = raw.get("harness_state_dir")
+    if state_dir is not None:
+        state_dir = _require_str(state_dir, "worktree.harness_state_dir")
+    remote_marker = raw.get("remote_sandbox_env_marker")
+    if remote_marker is not None:
+        remote_marker = _require_str(remote_marker, "worktree.remote_sandbox_env_marker")
+    return WorktreeConfig(
+        protected_branches=_require_str_tuple(raw["protected_branches"], "worktree.protected_branches")
+        if "protected_branches" in raw
+        else defaults.protected_branches,
+        safe_sandbox_entries=_require_str_tuple(raw["safe_sandbox_entries"], "worktree.safe_sandbox_entries")
+        if "safe_sandbox_entries" in raw
+        else defaults.safe_sandbox_entries,
+        sandbox_marker_paths=_require_str_tuple(raw["sandbox_marker_paths"], "worktree.sandbox_marker_paths")
+        if "sandbox_marker_paths" in raw
+        else defaults.sandbox_marker_paths,
+        reparse_unlink_relpaths=_require_str_tuple(
+            raw["reparse_unlink_relpaths"], "worktree.reparse_unlink_relpaths"
+        )
+        if "reparse_unlink_relpaths" in raw
+        else defaults.reparse_unlink_relpaths,
+        build_purge_relpaths=_require_str_tuple(raw["build_purge_relpaths"], "worktree.build_purge_relpaths")
+        if "build_purge_relpaths" in raw
+        else defaults.build_purge_relpaths,
+        pre_clean_command=pre_clean,
+        extra_orphan_roots=_require_str_tuple(raw["extra_orphan_roots"], "worktree.extra_orphan_roots")
+        if "extra_orphan_roots" in raw
+        else defaults.extra_orphan_roots,
+        harness_state_dir=state_dir,
+        env_summary_keys=_require_str_tuple(raw["env_summary_keys"], "worktree.env_summary_keys")
+        if "env_summary_keys" in raw
+        else defaults.env_summary_keys,
+        bootstrap_hint_posix=_require_str(raw["bootstrap_hint_posix"], "worktree.bootstrap_hint_posix", allow_empty=True)
+        if "bootstrap_hint_posix" in raw
+        else defaults.bootstrap_hint_posix,
+        bootstrap_hint_windows=_require_str(
+            raw["bootstrap_hint_windows"], "worktree.bootstrap_hint_windows", allow_empty=True
+        )
+        if "bootstrap_hint_windows" in raw
+        else defaults.bootstrap_hint_windows,
+        remote_sandbox_env_marker=remote_marker,
+        remote_sandbox_escalation_note=_require_str(
+            raw["remote_sandbox_escalation_note"], "worktree.remote_sandbox_escalation_note", allow_empty=True
+        )
+        if "remote_sandbox_escalation_note" in raw
+        else defaults.remote_sandbox_escalation_note,
+    )
+
+
+def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
+    _reject_unknown_keys(raw, _KNOWN_LEDGER_KEYS, "ledger")
+    defaults = LedgerConfig()
+    return LedgerConfig(
+        default_ledger_relpath=_require_str(raw["default_ledger_relpath"], "ledger.default_ledger_relpath")
+        if "default_ledger_relpath" in raw
+        else defaults.default_ledger_relpath,
+        default_markdown_relpath=_require_str(raw["default_markdown_relpath"], "ledger.default_markdown_relpath")
+        if "default_markdown_relpath" in raw
+        else defaults.default_markdown_relpath,
+        vault_root_env_var=_require_str(raw["vault_root_env_var"], "ledger.vault_root_env_var")
+        if "vault_root_env_var" in raw
+        else defaults.vault_root_env_var,
+        mlflow_uri_env_var=_require_str(raw["mlflow_uri_env_var"], "ledger.mlflow_uri_env_var")
+        if "mlflow_uri_env_var" in raw
+        else defaults.mlflow_uri_env_var,
+        provenance_watch_paths=_require_str_tuple(raw["provenance_watch_paths"], "ledger.provenance_watch_paths")
+        if "provenance_watch_paths" in raw
+        else defaults.provenance_watch_paths,
+    )
+
+
+def load_devkit_config(
+    repo_root: Path,
+    *,
+    config_path: Optional[Path] = None,
+    require_config: bool = False,
+) -> DevkitConfig:
+    """Load and validate a repository's devkit configuration (fail-closed on corrupt/unknown fields).
+
+    When ``config_path`` is omitted and neither ``.agents/devkit.json`` nor ``.devkit.json``
+    exists:
+      - If ``require_config=True``, raises ``DevkitConfigError``.
+      - Otherwise returns conservative defaults scoped to ``repo_root``.
+    """
+    root = Path(repo_root).resolve()
+    resolved_path = Path(config_path).resolve() if config_path is not None else find_devkit_config_path(root)
+    if resolved_path is None:
+        if require_config:
+            raise DevkitConfigError(
+                f"No devkit config found under {root} (expected one of {CONFIG_CANDIDATE_RELPATHS})"
+            )
+        return DevkitConfig(repo_name=root.name)
+    if not resolved_path.is_file():
+        raise DevkitConfigError(f"Explicit devkit config file does not exist: {resolved_path}")
+
+    try:
+        raw_text = resolved_path.read_text(encoding="utf-8")
+        raw_doc = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DevkitConfigError(f"Failed to parse devkit config {resolved_path}: {exc}") from exc
+
+    doc = _require_mapping(raw_doc, "root")
+    _reject_unknown_keys(doc, _KNOWN_TOP_KEYS, "root")
+
+    schema_version = _require_str(doc.get("schema_version", "1.0"), "schema_version")
+    if schema_version != "1.0":
+        raise DevkitConfigError(f"Unsupported devkit config schema_version {schema_version!r}; expected '1.0'")
+
+    repo_name = (
+        _require_str(doc["repo_name"], "repo_name")
+        if "repo_name" in doc
+        else root.name
+    )
+    github_repo = (
+        _require_str(doc["github_repo"], "github_repo", allow_empty=True)
+        if "github_repo" in doc
+        else ""
+    )
+    venv_candidates = (
+        _require_str_tuple(doc["venv_candidates"], "venv_candidates")
+        if "venv_candidates" in doc
+        else DEFAULT_VENV_CANDIDATES
+    )
+
+    rule0_cfg = (
+        _parse_rule0_section(_require_mapping(doc["rule0"], "rule0"))
+        if "rule0" in doc
+        else Rule0Config()
+    )
+    queue_cfg = (
+        _parse_queue_section(_require_mapping(doc["queue"], "queue"))
+        if "queue" in doc
+        else QueueConfig()
+    )
+    train_cfg = (
+        _parse_train_section(_require_mapping(doc["train"], "train"))
+        if "train" in doc
+        else TrainConfig()
+    )
+    worktree_cfg = (
+        _parse_worktree_section(_require_mapping(doc["worktree"], "worktree"))
+        if "worktree" in doc
+        else WorktreeConfig()
+    )
+    ledger_cfg = (
+        _parse_ledger_section(_require_mapping(doc["ledger"], "ledger"))
+        if "ledger" in doc
+        else LedgerConfig()
+    )
+
+    return DevkitConfig(
+        schema_version=schema_version,
+        repo_name=repo_name,
+        github_repo=github_repo,
+        venv_candidates=venv_candidates,
+        rule0=rule0_cfg,
+        queue=queue_cfg,
+        train=train_cfg,
+        worktree=worktree_cfg,
+        ledger=ledger_cfg,
+        config_path=resolved_path,
+    )

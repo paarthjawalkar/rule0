@@ -1,0 +1,903 @@
+"""Config-driven, harness-agnostic GitHub Issues Work Queue & Worktrain CLI (pure stdlib).
+
+Coordinates local workstations and stateless remote sandboxes (Devin, Antigravity Cloud,
+Codex Cloud, CI workers) via GitHub Issues, PRs, and `.agents/devkit.json`:
+  - Canonical workflow/queue labels + per-repo `area:*` path-glob inference
+  - Target-file overlap locking with fail-closed `area:*` fallback
+  - `flag-context` / `handoff` Draft PR remote-to-local escalation
+  - Rolling integration train (`retarget-pr`, `mark-integrated`, `resolve`, `reconcile-merged`)
+  - Worktrain ordered Sub-Issue / `blockedBy` DAG commands
+  - Fail-closed host resource telemetry probe for `dispatch-plan`
+"""
+
+from __future__ import annotations
+
+import argparse
+from fnmatch import fnmatch
+import json
+import logging
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if __package__ in (None, ""):
+    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    if _THIS_ROOT not in sys.path:
+        sys.path.insert(0, _THIS_ROOT)
+
+from core.config import DevkitConfig, load_devkit_config
+
+logger = logging.getLogger(__name__)
+GITHUB_API_BASE = "https://api.github.com"
+
+QUEUE_STATUS_LABELS: Dict[str, Dict[str, str]] = {
+    "greenlit:cloud": {"color": "0e8a16", "description": "Vetted spec runnable in a stateless remote sandbox"},
+    "greenlit:cloud-draft": {"color": "2da44e", "description": "Remote worker implements + unit tests, hands off via Draft PR"},
+    "greenlit:local": {"color": "1d76db", "description": "Vetted spec requiring local datasets, hardware, GPU, or simulator"},
+    "in-progress:cloud": {"color": "5319e7", "description": "Actively claimed by a remote sandbox worker"},
+    "in-progress:local": {"color": "0052cc", "description": "Actively claimed by a local workstation worker"},
+    "pr-open:cloud": {"color": "bfdadc", "description": "Remote worker PR open and awaiting integration"},
+    "pr-open:local": {"color": "c2e0c6", "description": "Local worker PR open and awaiting integration"},
+    "integrated:train": {"color": "006b75", "description": "Merged onto rolling integrate/train; stays open until main"},
+    "needs-local-context": {"color": "d93f0b", "description": "Paused by remote worker pending local data/hardware/decision"},
+    "needs-decision": {"color": "fbca04", "description": "Concrete A/B trade-off waiting on a human decision"},
+    "needs-design-and-approval": {"color": "d4c5f9", "description": "Unapproved roadmap concept requiring design review"},
+    "blocked": {"color": "b60205", "description": "Blocked on prerequisite work; fail-closed against claiming"},
+    "worktrain": {"color": "1d76db", "description": "Ordered container Epic grouping sub-issues into a sequential track"},
+    "priority:high": {"color": "b60205", "description": "Urgent stability or critical-path fix"},
+    "run-ci": {"color": "0e8a16", "description": "Opt-in flag requesting full CI execution on a PR"},
+}
+
+MODE_TO_LABEL: Dict[str, str] = {
+    "greenlit-cloud": "greenlit:cloud",
+    "greenlit-cloud-draft": "greenlit:cloud-draft",
+    "greenlit-local": "greenlit:local",
+    "needs-decision": "needs-decision",
+    "needs-design-and-approval": "needs-design-and-approval",
+    "blocked": "blocked",
+}
+
+PR_OPEN_LOCK_LABELS = frozenset({"pr-open:cloud", "pr-open:local"})
+IN_PROGRESS_LOCK_LABELS = frozenset({"in-progress:cloud", "in-progress:local"})
+ACTIVE_AREA_LOCK_LABELS = IN_PROGRESS_LOCK_LABELS | PR_OPEN_LOCK_LABELS
+TRANSIENT_LOCK_LABELS = ("in-progress:cloud", "in-progress:local", "pr-open:cloud", "pr-open:local", "needs-local-context")
+CLOUD_CLAIMABLE_LABELS = frozenset({"greenlit:cloud", "greenlit:cloud-draft"})
+INTEGRATED_TRAIN_LABEL = "integrated:train"
+WORKTRAIN_LABEL = "worktrain"
+BLOCKING_QUEUE_LABELS = frozenset(
+    {"blocked", "needs-decision", "needs-design-and-approval", WORKTRAIN_LABEL, INTEGRATED_TRAIN_LABEL}
+)
+DEFAULT_AREA_COLOR = "5319e7"
+
+_TARGET_PATH_RE = re.compile(r"`([^`\n]+)`")
+_GLOB_CHARS = frozenset({"*", "?", "["})
+
+GitHubRequester = Callable[[str, str, Optional[Dict[str, Any]], str], Any]
+
+
+class WorkQueueError(RuntimeError):
+    """Fail-closed error raised on queue validation, lock conflict, or GitHub API failures."""
+
+
+class GitHubAPIError(WorkQueueError):
+    def __init__(self, status: int, message: str, url: str = "") -> None:
+        self.status = int(status)
+        self.url = url
+        super().__init__(f"GitHub API HTTP {status} ({url}): {message}")
+
+
+def _non_interactive_git_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    env["GCM_INTERACTIVE"] = "never"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def resolve_github_token() -> str:
+    """Resolve a GitHub token from `GITHUB_TOKEN`, `GH_TOKEN`, `git credential fill`, or `gh auth token`."""
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    sub_env = _non_interactive_git_env()
+    try:
+        cred = subprocess.run(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=sub_env,
+        )
+        if cred.returncode == 0:
+            for line in cred.stdout.splitlines():
+                if "=" in line and line.split("=", 1)[0].strip() == "password":
+                    pw = line.split("=", 1)[1].strip()
+                    if pw:
+                        return pw
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("git credential fill unavailable: %s", exc)
+    try:
+        gh = subprocess.run(
+            ["gh", "auth", "token"],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env=sub_env,
+        )
+        if gh.returncode == 0 and gh.stdout.strip():
+            return gh.stdout.strip().splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("gh auth token unavailable: %s", exc)
+    return ""
+
+
+def default_github_request(
+    method: str,
+    url: str,
+    payload: Optional[Dict[str, Any]],
+    token: str,
+) -> Any:
+    clean_token = str(token or "").strip()
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "agent-devkit-work-queue/0.2",
+    }
+    if clean_token:
+        headers["Authorization"] = f"Bearer {clean_token}"
+    data_bytes: Optional[bytes] = None
+    if payload is not None:
+        data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except (OSError, ValueError, AttributeError):
+            body = str(exc)
+        if exc.code == 404 and not clean_token:
+            raise GitHubAPIError(
+                404,
+                f"GitHub returned 404 without a token (private repo?); export GITHUB_TOKEN/GH_TOKEN. {body}",
+                url=url,
+            ) from exc
+        raise GitHubAPIError(exc.code, body or str(exc.reason), url=url) from exc
+    except urllib.error.URLError as exc:
+        raise WorkQueueError(f"GitHub network error for {url}: {exc.reason}") from exc
+
+
+def graphql_request(
+    query: str,
+    variables: Dict[str, Any],
+    token: str,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    if not str(token or "").strip():
+        raise WorkQueueError("GitHub GraphQL operations require GITHUB_TOKEN / GH_TOKEN or `gh auth login`.")
+    resp = requester("POST", f"{GITHUB_API_BASE}/graphql", {"query": query, "variables": variables}, token)
+    if not isinstance(resp, dict):
+        raise WorkQueueError(f"Unexpected GraphQL response type: {type(resp).__name__}")
+    if resp.get("errors"):
+        raise WorkQueueError(f"GitHub GraphQL error: {resp['errors']}")
+    data = resp.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _split_repo(repo: str) -> Tuple[str, str]:
+    clean = str(repo or "").strip().strip("/")
+    if clean.count("/") != 1:
+        raise WorkQueueError(f"Repository must be 'owner/name' (set queue/github_repo or --repo); got {repo!r}")
+    owner, name = clean.split("/", 1)
+    if not owner or not name:
+        raise WorkQueueError(f"Repository must be 'owner/name'; got {repo!r}")
+    return owner, name
+
+
+def _resolve_repo_slug(repo: Optional[str], cfg: DevkitConfig) -> str:
+    slug = (repo or "").strip() or cfg.github_repo.strip()
+    if not slug:
+        raise WorkQueueError("No GitHub repository configured; pass --repo owner/name or set github_repo in devkit.json.")
+    _split_repo(slug)
+    return slug
+
+
+def _normalize_rel_path(raw: str) -> str:
+    s = str(raw or "").strip().strip("`'\"").replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.rstrip("/")
+
+
+def _extract_label_names(issue: Mapping[str, Any]) -> List[str]:
+    out: List[str] = []
+    for item in issue.get("labels") or ():
+        if isinstance(item, dict) and item.get("name"):
+            out.append(str(item["name"]))
+        elif isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return sorted(set(out))
+
+
+def normalize_area_labels(areas: Sequence[str], cfg: DevkitConfig) -> List[str]:
+    known = set(cfg.queue.area_labels.keys())
+    out: List[str] = []
+    for raw in areas:
+        for part in str(raw).split(","):
+            item = part.strip()
+            if not item:
+                continue
+            if known and item not in known:
+                raise WorkQueueError(f"Unknown area label {item!r}; valid: {sorted(known)}")
+            if item not in out:
+                out.append(item)
+    return out
+
+
+def infer_area_labels_from_paths(paths: Sequence[str], cfg: DevkitConfig) -> List[str]:
+    seam_set = {_normalize_rel_path(s) for s in cfg.queue.seam_files}
+    matched: List[str] = []
+    for raw in paths:
+        norm = _normalize_rel_path(raw)
+        if not norm or norm in seam_set:
+            continue
+        for area, patterns in cfg.queue.area_labels.items():
+            for pat in patterns:
+                npat = _normalize_rel_path(pat)
+                if npat.endswith("/**"):
+                    prefix = npat[:-3].rstrip("/")
+                    hit = norm == prefix or norm.startswith(prefix + "/")
+                else:
+                    hit = fnmatch(norm, npat)
+                if hit and area not in matched:
+                    matched.append(area)
+    return sorted(matched)
+
+
+def extract_issue_target_files(body: str) -> List[str]:
+    """Extract repo-relative paths declared under `## Target Files` or `- **Files:**`."""
+    text = str(body or "")
+    lines = text.splitlines()
+    found: List[str] = []
+    in_section = False
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^#{1,3}\s+target\s+files\b", stripped, re.IGNORECASE):
+            in_section = True
+            continue
+        if in_section and re.match(r"^#{1,3}\s+", stripped):
+            in_section = False
+            continue
+        if in_section or re.match(r"^[-*]\s+\*\*Files:\*\*", stripped, re.IGNORECASE):
+            for match in _TARGET_PATH_RE.findall(stripped):
+                cand = _normalize_rel_path(match)
+                if cand and ("/" in cand or "." in cand) and " " not in cand and cand not in found:
+                    found.append(cand)
+            if in_section and stripped.startswith(("-", "*")) and "`" not in stripped:
+                cand = _normalize_rel_path(stripped.lstrip("-* ").split()[0]) if stripped.lstrip("-* ").strip() else ""
+                if cand and ("/" in cand or "." in cand) and cand not in found:
+                    found.append(cand)
+    return found
+
+
+def _is_lockable_target(path: str, cfg: DevkitConfig) -> bool:
+    norm = _normalize_rel_path(path)
+    if not norm:
+        return False
+    seam_set = {_normalize_rel_path(s) for s in cfg.queue.seam_files}
+    if norm in seam_set:
+        return False
+    if norm.startswith("docs/") or norm.endswith(".md"):
+        return False
+    if norm.startswith("tests/") or "/test_" in norm or Path(norm).name.startswith("test_"):
+        return False
+    return True
+
+
+def _glob_static_prefix(pat: str) -> str:
+    idx = len(pat)
+    for i, ch in enumerate(pat):
+        if ch in _GLOB_CHARS:
+            idx = i
+            break
+    return pat[:idx].rstrip("/")
+
+
+def targets_overlap(a: str, b: str) -> bool:
+    na, nb = _normalize_rel_path(a), _normalize_rel_path(b)
+    if na == nb:
+        return True
+    a_glob = any(c in _GLOB_CHARS for c in na)
+    b_glob = any(c in _GLOB_CHARS for c in nb)
+    if not a_glob and not b_glob:
+        return False
+    if a_glob and not b_glob:
+        return fnmatch(nb, na) or (na.endswith("/**") and nb.startswith(na[:-3]))
+    if b_glob and not a_glob:
+        return fnmatch(na, nb) or (nb.endswith("/**") and na.startswith(nb[:-3]))
+    pa, pb = _glob_static_prefix(na), _glob_static_prefix(nb)
+    if not pa or not pb:
+        return True
+    return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
+def detect_active_conflicts(
+    candidate: Mapping[str, Any],
+    open_issues: Sequence[Mapping[str, Any]],
+    cfg: DevkitConfig,
+) -> List[Dict[str, Any]]:
+    """Detect target-file overlap (or fail-closed `area:*` collision when target files are absent)."""
+    cand_num = int(candidate["number"])
+    cand_labels = set(_extract_label_names(candidate))
+    known_areas = set(cfg.queue.area_labels.keys())
+    cand_areas = cand_labels & known_areas
+    cand_targets = [p for p in extract_issue_target_files(str(candidate.get("body") or "")) if _is_lockable_target(p, cfg)]
+    conflicts: List[Dict[str, Any]] = []
+
+    for other in open_issues:
+        onum = int(other["number"])
+        if onum == cand_num:
+            continue
+        olabels = set(_extract_label_names(other))
+        if not (olabels & ACTIVE_AREA_LOCK_LABELS):
+            continue
+        other_targets = [p for p in extract_issue_target_files(str(other.get("body") or "")) if _is_lockable_target(p, cfg)]
+        if cand_targets and other_targets:
+            overlaps = sorted({f"{a} <-> {b}" for a in cand_targets for b in other_targets if targets_overlap(a, b)})
+            if overlaps:
+                conflicts.append({"issue": onum, "reason": "target_file_overlap", "overlaps": overlaps})
+        else:
+            shared_areas = sorted(cand_areas & (olabels & known_areas))
+            if shared_areas:
+                conflicts.append({"issue": onum, "reason": "area_lock_no_target_files", "areas": shared_areas})
+    return conflicts
+
+
+def _paginate_open_issues(repo: str, token: str, requester: GitHubRequester) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    page = 1
+    while True:
+        url = f"{GITHUB_API_BASE}/repos/{repo}/issues?state=open&per_page=100&page={page}"
+        batch = requester("GET", url, None, token)
+        if not isinstance(batch, list) or not batch:
+            break
+        out.extend(item for item in batch if isinstance(item, dict) and "pull_request" not in item)
+        if len(batch) < 100:
+            break
+        page += 1
+    return out
+
+
+def ensure_labels(
+    repo: str,
+    cfg: DevkitConfig,
+    token: str,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    desired: Dict[str, Dict[str, str]] = dict(QUEUE_STATUS_LABELS)
+    for area in sorted(cfg.queue.area_labels):
+        desired.setdefault(area, {"color": DEFAULT_AREA_COLOR, "description": f"Subsystem ownership: {area}"})
+    existing_raw = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/labels?per_page=100", None, token)
+    existing = {str(x["name"]): x for x in (existing_raw or []) if isinstance(x, dict) and x.get("name")}
+    created: List[str] = []
+    for name, spec in desired.items():
+        if name not in existing:
+            requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/labels", {"name": name, **spec}, token)
+            created.append(name)
+    return {"repo": repo, "created": created, "existing_count": len(existing)}
+
+
+def list_queue(
+    repo: str,
+    cfg: DevkitConfig,
+    token: str,
+    *,
+    area_filter: Optional[str] = None,
+    include_all: bool = False,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    issues = _paginate_open_issues(repo, token, requester)
+    norm_area = normalize_area_labels([area_filter], cfg)[0] if area_filter else None
+    known_areas = set(cfg.queue.area_labels.keys())
+    claimable: List[Dict[str, Any]] = []
+    conflicts_map: Dict[int, List[Dict[str, Any]]] = {}
+    active_areas: Set[str] = set()
+
+    for issue in issues:
+        labels = set(_extract_label_names(issue))
+        if labels & ACTIVE_AREA_LOCK_LABELS:
+            active_areas.update(labels & known_areas)
+
+    for issue in issues:
+        labels = set(_extract_label_names(issue))
+        if norm_area and norm_area not in labels:
+            continue
+        num = int(issue["number"])
+        is_ready = bool(labels & (CLOUD_CLAIMABLE_LABELS | {"greenlit:local"}))
+        if not include_all and not is_ready:
+            continue
+        if labels & (BLOCKING_QUEUE_LABELS | ACTIVE_AREA_LOCK_LABELS):
+            continue
+        c_list = detect_active_conflicts(issue, issues, cfg)
+        entry = {
+            "number": num,
+            "title": str(issue.get("title") or ""),
+            "url": str(issue.get("html_url") or ""),
+            "labels": sorted(labels),
+            "priority_high": "priority:high" in labels,
+            "target_files": extract_issue_target_files(str(issue.get("body") or "")),
+        }
+        if c_list:
+            conflicts_map[num] = c_list
+        elif is_ready:
+            claimable.append(entry)
+
+    claimable.sort(key=lambda x: (not x["priority_high"], x["number"]))
+    return {
+        "repo": repo,
+        "claimable_now": claimable,
+        "claimable_now_count": len(claimable),
+        "blocking_conflicts": conflicts_map,
+        "active_areas": sorted(active_areas),
+    }
+
+
+def _build_remote_escalation_footer(cfg: DevkitConfig) -> str:
+    choices = "|".join(cfg.queue.needed_context_choices)
+    return (
+        "\n---\n"
+        "### Remote Sandbox Execution Contract\n"
+        f"- Work on a feature branch off `origin/{cfg.queue.integration_branch}` (or `origin/main`); never push directly to `main`.\n"
+        "- Follow `standards/RULE0.md` (Pre-Edit Fail-Closed & Deletions Contract, zero shims, `rule0_guard.py --check --check-diff`).\n"
+        f"- If missing local context (`{choices}`), **STOP** and open a Draft PR via `flag-context --needed <{choices}> --create-draft-pr`.\n"
+    )
+
+
+def create_issue(
+    repo: str,
+    cfg: DevkitConfig,
+    token: str,
+    *,
+    title: str,
+    body: str,
+    mode: str,
+    areas: Sequence[str] = (),
+    files: Sequence[str] = (),
+    priority_high: bool = False,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    if mode not in MODE_TO_LABEL:
+        raise WorkQueueError(f"Invalid --mode {mode!r}; expected one of {sorted(MODE_TO_LABEL)}")
+    norm_files = [_normalize_rel_path(f) for raw in files for f in str(raw).split(",") if f.strip()]
+    area_labels = normalize_area_labels(areas, cfg) if areas else infer_area_labels_from_paths(norm_files, cfg)
+    eff_body = body.strip()
+    if norm_files and "## Target Files" not in eff_body:
+        eff_body += "\n\n## Target Files\n" + "\n".join(f"- `{p}`" for p in norm_files)
+    if mode in ("greenlit-cloud", "greenlit-cloud-draft"):
+        eff_body += _build_remote_escalation_footer(cfg)
+    labels = sorted({MODE_TO_LABEL[mode], *area_labels, *(["priority:high"] if priority_high else [])})
+    return requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/issues", {"title": title, "body": eff_body, "labels": labels}, token)
+
+
+def claim_issue(
+    repo: str,
+    cfg: DevkitConfig,
+    token: str,
+    *,
+    issue_number: int,
+    branch: str,
+    env: str = "cloud",
+    force: bool = False,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    issue = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}", None, token)
+    labels = set(_extract_label_names(issue))
+    blocked_hits = sorted(labels & BLOCKING_QUEUE_LABELS)
+    if blocked_hits and not force:
+        raise WorkQueueError(f"Issue #{issue_number} cannot be claimed; blocking labels: {blocked_hits}")
+    if env == "cloud" and not (labels & CLOUD_CLAIMABLE_LABELS) and not force:
+        raise WorkQueueError(f"Issue #{issue_number} is not labeled greenlit:cloud / greenlit:cloud-draft.")
+    if not force:
+        conflicts = detect_active_conflicts(issue, _paginate_open_issues(repo, token, requester), cfg)
+        if conflicts:
+            raise WorkQueueError(f"Issue #{issue_number} conflicts with active work: {conflicts}")
+    lock_label = "in-progress:cloud" if env == "cloud" else "in-progress:local"
+    new_labels = sorted((labels - set(TRANSIENT_LOCK_LABELS)) | {lock_label})
+    requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}", {"labels": new_labels}, token)
+    requester(
+        "POST",
+        f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}/comments",
+        {"body": f"Claimed (`{lock_label}`) on branch `{branch}`."},
+        token,
+    )
+    return {"number": issue_number, "claimed_label": lock_label, "branch": branch, "labels": new_labels}
+
+
+def _git_verify_commit_on_ref(repo_dir: Path, commit: str, ref: str) -> None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", commit, ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise WorkQueueError(f"Fail-closed: commit {commit!r} is NOT an ancestor of {ref!r}.")
+
+
+def mark_integrated(
+    repo: str,
+    token: str,
+    *,
+    issue_numbers: Sequence[int],
+    branch: str,
+    commit: Optional[str] = None,
+    pr: Optional[int] = None,
+    summary: str = "",
+    verify_on_branch: bool = False,
+    repo_dir: Optional[Path] = None,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    if verify_on_branch and commit:
+        _git_verify_commit_on_ref(repo_dir or Path.cwd(), commit, f"origin/{branch.removeprefix('origin/')}")
+    updated: List[Dict[str, Any]] = []
+    for num in issue_numbers:
+        issue = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}", None, token)
+        labels = set(_extract_label_names(issue))
+        new_labels = sorted((labels - set(TRANSIENT_LOCK_LABELS)) | {INTEGRATED_TRAIN_LABEL})
+        requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}", {"labels": new_labels}, token)
+        note = f"Integrated onto `{branch}`"
+        if commit:
+            note += f" (`{commit[:10]}`)"
+        if pr:
+            note += f" via PR #{pr}"
+        if summary:
+            note += f". {summary}"
+        requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}/comments", {"body": note}, token)
+        updated.append({"number": int(num), "labels": new_labels})
+    return {"branch": branch, "commit": commit or "", "issues": updated, "newly_unblocked_on_train": []}
+
+
+def resolve_issues(
+    repo: str,
+    token: str,
+    *,
+    issue_numbers: Sequence[int],
+    commit: Optional[str] = None,
+    pr: Optional[int] = None,
+    summary: str = "",
+    verify_on_main: bool = False,
+    repo_dir: Optional[Path] = None,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    if verify_on_main and commit:
+        _git_verify_commit_on_ref(repo_dir or Path.cwd(), commit, "origin/main")
+    strip_set = set(TRANSIENT_LOCK_LABELS) | {INTEGRATED_TRAIN_LABEL} | CLOUD_CLAIMABLE_LABELS | {"greenlit:local"}
+    resolved: List[int] = []
+    for num in issue_numbers:
+        issue = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}", None, token)
+        labels = set(_extract_label_names(issue))
+        new_labels = sorted(labels - strip_set)
+        patch_body: Dict[str, Any] = {"labels": new_labels}
+        if str(issue.get("state") or "").lower() != "closed":
+            patch_body["state"] = "closed"
+            note = f"Resolved on `main`" + (f" (`{commit[:10]}`)" if commit else "") + (f" via PR #{pr}" if pr else "")
+            if summary:
+                note += f". {summary}"
+            requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}/comments", {"body": note}, token)
+        requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}", patch_body, token)
+        resolved.append(int(num))
+    return {"resolved": resolved, "commit": commit or ""}
+
+
+def flag_context(
+    repo: str,
+    cfg: DevkitConfig,
+    token: str,
+    *,
+    issue_number: int,
+    needed: str,
+    reason: str,
+    branch: str = "",
+    validation_plan: str = "",
+    base: str = "main",
+    create_draft_pr: bool = False,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    if needed not in cfg.queue.needed_context_choices:
+        raise WorkQueueError(f"Invalid --needed {needed!r}; choose from {cfg.queue.needed_context_choices}")
+    issue = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}", None, token)
+    labels = set(_extract_label_names(issue))
+    new_labels = sorted((labels - IN_PROGRESS_LOCK_LABELS) | {"needs-local-context"})
+    requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}", {"labels": new_labels}, token)
+    comment = f"Paused (`needs-local-context`, needed: `{needed}`): {reason}"
+    if branch:
+        comment += f"\n- **Branch:** `{branch}`"
+    if validation_plan:
+        comment += f"\n- **Local Validation Plan:** {validation_plan}"
+    requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}/comments", {"body": comment}, token)
+    pr_url = ""
+    if create_draft_pr:
+        if not branch:
+            raise WorkQueueError("--create-draft-pr requires --branch")
+        pr = requester(
+            "POST",
+            f"{GITHUB_API_BASE}/repos/{repo}/pulls",
+            {
+                "title": f"[WIP] {issue.get('title', f'Issue #{issue_number}')}",
+                "head": branch,
+                "base": base,
+                "draft": True,
+                "body": f"Refs #{issue_number}\n\n{comment}",
+            },
+            token,
+        )
+        pr_url = str(pr.get("html_url") or "")
+    return {"number": issue_number, "needed": needed, "labels": new_labels, "draft_pr_url": pr_url}
+
+
+def complete_issue(
+    repo: str,
+    cfg: DevkitConfig,
+    token: str,
+    *,
+    issue_number: int,
+    branch: str,
+    summary: str,
+    base: str = "main",
+    env: str = "cloud",
+    also_closes: Sequence[int] = (),
+    create_pr: bool = False,
+    run_ci: bool = False,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    issue = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/issues/{issue_number}", None, token)
+    labels = set(_extract_label_names(issue))
+    if "greenlit:cloud-draft" in labels and env == "cloud":
+        raise WorkQueueError(
+            f"Fail-closed: Issue #{issue_number} is `greenlit:cloud-draft`; use `flag-context --create-draft-pr` instead of `complete`."
+        )
+    all_ids = [issue_number, *[int(x) for x in also_closes if int(x) != issue_number]]
+    pr_label = "pr-open:cloud" if env == "cloud" else "pr-open:local"
+    known_areas = set(cfg.queue.area_labels.keys())
+    pr_areas: Set[str] = set()
+    for num in all_ids:
+        it = issue if num == issue_number else requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}", None, token)
+        il = set(_extract_label_names(it))
+        pr_areas.update(il & known_areas)
+        updated_labels = sorted((il - IN_PROGRESS_LOCK_LABELS - {"needs-local-context"}) | {pr_label})
+        requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}", {"labels": updated_labels}, token)
+        requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/issues/{num}/comments", {"body": f"Completed on `{branch}`.\n\n{summary}"}, token)
+
+    pr_url = ""
+    if create_pr:
+        closes_lines = "\n".join(f"Closes #{n}" for n in all_ids)
+        pr = requester(
+            "POST",
+            f"{GITHUB_API_BASE}/repos/{repo}/pulls",
+            {"title": str(issue.get("title") or f"Issue #{issue_number}"), "head": branch, "base": base, "body": f"{closes_lines}\n\n{summary}"},
+            token,
+        )
+        pr_num = int(pr["number"])
+        pr_url = str(pr.get("html_url") or "")
+        apply_labels = sorted(pr_areas | ({"run-ci"} if run_ci else set()))
+        if apply_labels:
+            requester("POST", f"{GITHUB_API_BASE}/repos/{repo}/issues/{pr_num}/labels", {"labels": apply_labels}, token)
+    return {"issues": all_ids, "pr_url": pr_url, "branch": branch, "base": base}
+
+
+def retarget_pr(
+    repo: str,
+    token: str,
+    *,
+    pr_number: int,
+    base: str,
+    dry_run: bool = False,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    pr = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}", None, token)
+    cur_base = str((pr.get("base") or {}).get("ref") or "")
+    changed = cur_base != base
+    if changed and not dry_run:
+        requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}", {"base": base}, token)
+    return {"pr": pr_number, "previous_base": cur_base, "base": base, "changed": changed, "dry_run": dry_run}
+
+
+def promote_pr(
+    repo: str,
+    token: str,
+    *,
+    pr_number: int,
+    validation_summary: str,
+    requester: GitHubRequester = default_github_request,
+) -> Dict[str, Any]:
+    pr = requester("GET", f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}", None, token)
+    if pr.get("draft"):
+        node_id = str(pr.get("node_id") or "")
+        graphql_request(
+            "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }",
+            {"id": node_id},
+            token,
+            requester,
+        )
+    new_title = re.sub(r"^\[WIP\]\s*", "", str(pr.get("title") or ""), flags=re.IGNORECASE).strip()
+    new_body = re.sub(r"\bRefs\s+#(\d+)", r"Closes #\1", str(pr.get("body") or ""))
+    new_body += f"\n\n### Local Validation\n{validation_summary}\n"
+    requester("PATCH", f"{GITHUB_API_BASE}/repos/{repo}/pulls/{pr_number}", {"title": new_title, "body": new_body}, token)
+    return {"pr": pr_number, "title": new_title, "promoted": True}
+
+
+def probe_host_resources() -> Dict[str, Any]:
+    """Fail-closed cross-platform host CPU/RAM/GPU telemetry probe for worker autoscaling."""
+    cpu_count = os.cpu_count()
+    free_ram_gb: Optional[float] = None
+    try:
+        if hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
+            free_ram_gb = round((os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) / (1024**3), 2)
+        elif platform.system() == "Darwin":
+            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, check=False, timeout=5)
+            if vm.returncode == 0:
+                pages_free = 0
+                for line in vm.stdout.splitlines():
+                    if line.startswith(("Pages free:", "Pages inactive:", "Pages speculative:")):
+                        m = re.search(r"(\d+)", line)
+                        if m:
+                            pages_free += int(m.group(1))
+                free_ram_gb = round((pages_free * 16384) / (1024**3), 2)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        free_ram_gb = None
+
+    gpu_available = False
+    try:
+        smi = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, check=False, timeout=3)
+        gpu_available = smi.returncode == 0 and bool(smi.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        gpu_available = False
+
+    if cpu_count is None or free_ram_gb is None:
+        return {"status": "unavailable", "cpu_count": cpu_count, "free_ram_gb": free_ram_gb, "gpu_slots": 0, "max_safe_workers": 0}
+    max_workers = max(0, min(int(cpu_count // 2), int(max(0.0, free_ram_gb - 6.0) // 3.0) + 1 if free_ram_gb >= 6.0 else 0))
+    return {
+        "status": "ok",
+        "cpu_count": cpu_count,
+        "free_ram_gb": free_ram_gb,
+        "gpu_slots": 1 if gpu_available else 0,
+        "max_safe_workers": max_workers,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="agent-devkit GitHub Issues Work Queue & Worktrain CLI")
+    parser.add_argument("--repo", default=None, help="GitHub repository slug (owner/name); overrides devkit.json")
+    parser.add_argument("--repo-dir", default=".", help="Local repository root containing .agents/devkit.json")
+    parser.add_argument("--config", default=None, help="Explicit path to devkit.json")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("ensure-labels")
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--area", default=None)
+    p_list.add_argument("--all", dest="include_all", action="store_true")
+
+    p_view = sub.add_parser("view")
+    p_view.add_argument("issue", type=int)
+
+    p_create = sub.add_parser("create")
+    p_create.add_argument("--title", required=True)
+    p_create.add_argument("--body", default="")
+    p_create.add_argument("--mode", required=True, choices=sorted(MODE_TO_LABEL))
+    p_create.add_argument("--area", action="append", default=[])
+    p_create.add_argument("--files", action="append", default=[])
+    p_create.add_argument("--priority-high", action="store_true")
+
+    p_claim = sub.add_parser("claim")
+    p_claim.add_argument("issue", type=int)
+    p_claim.add_argument("--branch", required=True)
+    p_claim.add_argument("--env", choices=("cloud", "local"), default="cloud")
+    p_claim.add_argument("--force", action="store_true")
+
+    p_flag = sub.add_parser("flag-context")
+    p_flag.add_argument("issue", type=int)
+    p_flag.add_argument("--needed", required=True)
+    p_flag.add_argument("--reason", required=True)
+    p_flag.add_argument("--branch", default="")
+    p_flag.add_argument("--validation-plan", default="")
+    p_flag.add_argument("--base", default="main")
+    p_flag.add_argument("--create-draft-pr", action="store_true")
+
+    p_comp = sub.add_parser("complete")
+    p_comp.add_argument("issue", type=int)
+    p_comp.add_argument("--branch", required=True)
+    p_comp.add_argument("--summary", required=True)
+    p_comp.add_argument("--base", default="main")
+    p_comp.add_argument("--env", choices=("cloud", "local"), default="cloud")
+    p_comp.add_argument("--also-closes", nargs="*", type=int, default=[])
+    p_comp.add_argument("--create-pr", action="store_true")
+    p_comp.add_argument("--run-ci", action="store_true")
+
+    p_rt = sub.add_parser("retarget-pr")
+    p_rt.add_argument("pr", type=int)
+    p_rt.add_argument("--base", required=True)
+    p_rt.add_argument("--dry-run", action="store_true")
+
+    p_prom = sub.add_parser("promote")
+    p_prom.add_argument("pr", type=int)
+    p_prom.add_argument("--validation-summary", required=True)
+
+    p_mi = sub.add_parser("mark-integrated")
+    p_mi.add_argument("issues", nargs="+", type=int)
+    p_mi.add_argument("--branch", required=True)
+    p_mi.add_argument("--commit", default=None)
+    p_mi.add_argument("--pr", type=int, default=None)
+    p_mi.add_argument("--summary", default="")
+    p_mi.add_argument("--verify-on-branch", action="store_true")
+
+    p_res = sub.add_parser("resolve")
+    p_res.add_argument("issues", nargs="+", type=int)
+    p_res.add_argument("--commit", default=None)
+    p_res.add_argument("--pr", type=int, default=None)
+    p_res.add_argument("--summary", default="")
+    p_res.add_argument("--verify-on-main", action="store_true")
+
+    p_dp = sub.add_parser("dispatch-plan")
+    p_dp.add_argument("--with-host-resources", action="store_true")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        repo_dir = Path(args.repo_dir).resolve()
+        cfg = load_devkit_config(repo_dir, config_path=Path(args.config) if args.config else None)
+        slug = _resolve_repo_slug(args.repo, cfg)
+        tok = resolve_github_token()
+
+        if args.command == "ensure-labels":
+            out: Any = ensure_labels(slug, cfg, tok)
+        elif args.command == "list":
+            out = list_queue(slug, cfg, tok, area_filter=args.area, include_all=args.include_all)
+        elif args.command == "view":
+            out = default_github_request("GET", f"{GITHUB_API_BASE}/repos/{slug}/issues/{args.issue}", None, tok)
+        elif args.command == "create":
+            out = create_issue(slug, cfg, tok, title=args.title, body=args.body, mode=args.mode, areas=args.area, files=args.files, priority_high=args.priority_high)
+        elif args.command == "claim":
+            out = claim_issue(slug, cfg, tok, issue_number=args.issue, branch=args.branch, env=args.env, force=args.force)
+        elif args.command == "flag-context":
+            out = flag_context(slug, cfg, tok, issue_number=args.issue, needed=args.needed, reason=args.reason, branch=args.branch, validation_plan=args.validation_plan, base=args.base, create_draft_pr=args.create_draft_pr)
+        elif args.command == "complete":
+            out = complete_issue(slug, cfg, tok, issue_number=args.issue, branch=args.branch, summary=args.summary, base=args.base, env=args.env, also_closes=args.also_closes, create_pr=args.create_pr, run_ci=args.run_ci)
+        elif args.command == "retarget-pr":
+            out = retarget_pr(slug, tok, pr_number=args.pr, base=args.base, dry_run=args.dry_run)
+        elif args.command == "promote":
+            out = promote_pr(slug, tok, pr_number=args.pr, validation_summary=args.validation_summary)
+        elif args.command == "mark-integrated":
+            out = mark_integrated(slug, tok, issue_numbers=args.issues, branch=args.branch, commit=args.commit, pr=args.pr, summary=args.summary, verify_on_branch=args.verify_on_branch, repo_dir=repo_dir)
+        elif args.command == "resolve":
+            out = resolve_issues(slug, tok, issue_numbers=args.issues, commit=args.commit, pr=args.pr, summary=args.summary, verify_on_main=args.verify_on_main, repo_dir=repo_dir)
+        elif args.command == "dispatch-plan":
+            q = list_queue(slug, cfg, tok)
+            out = {"queue": q, **({"host_resources": probe_host_resources()} if args.with_host_resources else {})}
+        else:
+            raise WorkQueueError(f"Unknown command: {args.command}")
+    except (WorkQueueError, ValueError) as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

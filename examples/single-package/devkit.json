@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "repo_name": "sample-service",
+  "github_repo": "acme/sample-service",
+  "venv_candidates": [".local_env/venv", ".venv"],
+  "rule0": {
+    "scan_dirs": ["src", "scripts"],
+    "strict_src_dirs": ["src"],
+    "watch_paths": ["src", "scripts", "AGENTS.md", ".agents", "docs/agents"],
+    "skip_dirs": [
+      ".git",
+      "__pycache__",
+      "node_modules",
+      ".venv",
+      ".local_env",
+      ".pytest_cache",
+      "vendor_readonly",
+      "experiments",
+      "data",
+      "models"
+    ],
+    "agents_md_max_bytes": 24000,
+    "check_broad_except": true,
+    "check_data_swallowers": true,
+    "check_auto_defaults": true,
+    "check_private_imports": true,
+    "check_hardcoded_paths_in_src": true,
+    "check_inline_vocab_in_diff": false,
+    "enforce_pr_integration_guard": true,
+    "enforce_dependabot_gate": false,
+    "use_ast_cache": true,
+    "extra_checks_module": "scripts/rule0_repo_checks.py",
+    "required_governance_files": ["AGENTS.md"]
+  },
+  "queue": {
+    "area_labels": {
+      "area:core": ["src/core/**", "src/engine.py"],
+      "area:routing": ["src/router.py", "src/*route*", "src/*dispatch*"],
+      "area:storage": ["src/*store*", "src/*cache*", "src/*ledger*"],
+      "area:dx-tooling": ["scripts/**", "pyproject.toml", ".agents/**"]
+    },
+    "seam_files": ["pyproject.toml", "AGENTS.md"],
+    "needed_context_choices": ["local_data", "gpu", "hardware_bench", "decision"],
+    "bootstrap_commands": {
+      "dev": "bash scripts/setup_local_env.sh --profile dev"
+    },
+    "integration_branch": "integrate/train",
+    "drift_cap_prs": 10
+  },
+  "train": {
+    "base_branch": "integrate/train",
+    "drift_cap_prs": 10,
+    "compileall_targets": ["src", "scripts"],
+    "xdist_workers": 0
+  },
+  "worktree": {
+    "protected_branches": ["main"],
+    "bootstrap_hint_posix": "Run 'bash scripts/setup_local_env.sh --profile dev' when initializing a fresh worktree."
+  },
+  "ledger": {
+    "default_ledger_relpath": "experiments/ledger.jsonl",
+    "default_markdown_relpath": "experiments/LEDGER.md",
+    "provenance_watch_paths": ["src", "scripts"]
+  }
+}

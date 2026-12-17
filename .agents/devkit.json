@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "repo_name": "agent-devkit",
+  "github_repo": "",
+  "venv_candidates": [".venv"],
+  "rule0": {
+    "scan_dirs": ["core", "examples"],
+    "strict_src_dirs": ["core"],
+    "watch_paths": ["core", "standards", "skills", "enforcement", "adapters", "AGENTS.md", ".agents"],
+    "skip_dirs": [".git", "__pycache__", ".venv", ".pytest_cache"],
+    "agents_md_max_bytes": 24000,
+    "check_broad_except": true,
+    "check_data_swallowers": true,
+    "check_auto_defaults": true,
+    "check_private_imports": true,
+    "check_hardcoded_paths_in_src": true,
+    "check_inline_vocab_in_diff": false,
+    "enforce_pr_integration_guard": true,
+    "enforce_dependabot_gate": true,
+    "use_ast_cache": true,
+    "required_governance_files": [
+      "AGENTS.md",
+      "standards/RULE0.md",
+      "skills/rule0-diff-audit/SKILL.md",
+      "adapters/antigravity/hooks.json"
+    ]
+  },
+  "ledger": {
+    "provenance_watch_paths": ["core"]
+  }
+}

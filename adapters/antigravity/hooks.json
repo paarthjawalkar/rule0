@@ -1,0 +1,30 @@
+{
+  "rule0-anti-hack-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python \"../../core/rule0_guard.py\" || (python -c \"\" && exit 1 || python3 \"../../core/rule0_guard.py\")",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"../../core/rule0_guard.py\" || (python -c \"\" && exit 1 || python3 \"../../core/rule0_guard.py\")",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python \"../../core/rule0_guard.py\" || (python -c \"\" && exit 1 || python3 \"../../core/rule0_guard.py\")",
+        "timeout": 25
+      }
+    ]
+  }
+}
