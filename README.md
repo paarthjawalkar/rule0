@@ -24,3 +24,9 @@ python3 -m unittest discover -s tests -v
 ```
 
 See [`HARNESS_INTEGRATION.md`](HARNESS_INTEGRATION.md) for mounting `agent-devkit` in Antigravity, Devin, Codex, Claude Code, Cursor, or CI.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (see also [`NOTICE`](NOTICE)).
+
+`agent-devkit` is a general developer workflow and static-check toolkit provided on an **"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND**, either express or implied. Users remain solely responsible for independently verifying any code, configurations, or systems in which it is used.
