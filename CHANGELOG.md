@@ -2,6 +2,11 @@
 
 All notable changes to `agent-devkit` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.2.1 — Rule 0 Parity Patch
+
+- `core/rule0_guard.py`: Treat HTTP error-response calls (`send_error`, `send_response`, `send_json`, `_send_json`), `append`/`add`, and error/status variable assignments (`err`, `warn`, `fail`, `bad`, `drop`, `status`, `ok`) as recorded handlers in `_handler_records_or_logs`.
+- `core/rule0_guard.py`: Preserve leading dot prefix on relative private imports (e.g., `from .mod import _hidden`).
+
 ## 0.2.0 — Initial Public Release (Phases 1 & 2)
 
 - **Core (pure stdlib, Python >= 3.12):**

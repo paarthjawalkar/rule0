@@ -78,6 +78,24 @@ class TestRule0GuardDualProfile(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            (root / "src" / "clean.py").write_text(
+                "import json\n"
+                "def ok_http(resp):\n"
+                "    try:\n"
+                "        json.loads('{')\n"
+                "    except json.JSONDecodeError:\n"
+                "        resp.send_error(400)\n"
+                "def ok_record():\n"
+                "    last_err = None\n"
+                "    try:\n"
+                "        json.loads('{')\n"
+                "    except json.JSONDecodeError as exc:\n"
+                "        last_err = exc\n"
+                "    return last_err\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "rel_priv.py").write_text("from .clean import _hidden\n", encoding="utf-8")
+
             violations = audit_repo_rule0_invariants(root, use_cache=False)
             joined = "\n".join(violations)
             self.assertIn("[L4 AGENTS Budget]", joined)
@@ -85,9 +103,11 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             self.assertIn("[SilentSwallower]", joined)
             self.assertIn("[AutoDefault]", joined)
             self.assertIn("[PrivateImport]", joined)
+            self.assertIn("from .clean import _hidden", joined)
             self.assertIn("[HardcodedPath]", joined)
             self.assertIn("[CustomDomainCheck]", joined)
             self.assertNotIn("ok_boundary", joined)
+            self.assertNotIn("src/clean.py", joined)
 
     def test_profile_a_extra_checks_fails_closed_when_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:

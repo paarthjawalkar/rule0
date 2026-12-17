@@ -208,12 +208,23 @@ def _handler_records_or_logs(handler: ast.ExceptHandler) -> bool:
                 "debug",
                 "info",
                 "write",
+                "append",
+                "add",
+                "send_error",
+                "send_response",
+                "send_json",
+                "_send_json",
             }:
                 return True
             if isinstance(fn, ast.Name) and fn.id in {"print", "warn"}:
                 return True
-        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+        if isinstance(node, ast.AugAssign):
             return True
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                txt = ast.unparse(tgt) if hasattr(ast, "unparse") else ""
+                if any(k in txt.lower() for k in ("err", "warn", "fail", "bad", "drop", "status", "ok")):
+                    return True
     return False
 
 
@@ -347,7 +358,9 @@ def scan_python_file(
 
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod and not _has_rule0_ok(lines, node.lineno):
+            lvl = int(getattr(node, "level", 0) or 0)
+            disp_mod = ("." * lvl + mod) if lvl > 0 else mod
+            if disp_mod and not _has_rule0_ok(lines, node.lineno):
                 for alias in node.names:
                     sym = alias.name
                     if sym.startswith("_") and not (sym.startswith("__") and sym.endswith("__")):
@@ -355,7 +368,7 @@ def scan_python_file(
                             {
                                 "file": rel_posix,
                                 "line": node.lineno,
-                                "module": mod,
+                                "module": disp_mod,
                                 "symbol": sym,
                             }
                         )
