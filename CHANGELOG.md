@@ -2,6 +2,19 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.5.0 — Spec-Driven Iterative Development (SDID) Multi-Ledger, Typed Evidence & AST Graph Bridge
+
+- **SDID Naming (`standards/SDID.md`, `README.md`, `AGENTS.md`, `skills/spec-distill-and-audit/SKILL.md`):**
+  - Renamed *Evidence-Backed (Two-Stroke) SDD* to **SDID (Spec-Driven Iterative Development)** (`standards/EVIDENCE_BACKED_SDD.md` → `standards/SDID.md`) to highlight iterative trial-and-error refinement over up-front waterfall specs.
+- **Multi-Ledger & Config Auto-Discovery (`rule0/config.py`, `rule0/spec.py`):**
+  - Added optional `"spec"` section in `.agents/rule0.json` (`spec_dir`, `ledger_paths` with glob support, `enforce_graph_imports`).
+  - Made `--ledger-path` repeatable (`action="append"`, supporting globs) and added `--verify-ledger` to auto-discover ledgers and `spec_dir` from `.agents/rule0.json`.
+- **Typed `evidence_refs` & Dead-End Outcome Guard (`rule0/spec.py`):**
+  - Supported typed prefixes in `DEC-*.md` `evidence_refs` (`run:<id>`, `pr:<N>`, `issue:<N>`, `commit:<sha>`, `doc:<path>`, `test:<path>`, `audit:<path>`, while keeping bare `<run_id>` backwards compatible) so non-ML architectural/security ADRs coexist cleanly with ML experiment ledger runs.
+  - Added semantic fail-closed check rejecting `status: accepted` decisions that cite *only* `rejected_dead_end` ledger runs.
+- **`system_graph.json` ↔ Python AST Import Bridge (`rule0/spec.py`, `rule0/guard.py`):**
+  - Added optional `module_globs` on `system_graph.json` nodes, `audit_spec_graph_imports()`, `--check-graph-imports` CLI flag, and automatic enforcement inside `rule0/guard.py` when `spec.enforce_graph_imports: true` (honoring `# rule0-ok:`).
+
 ## 0.4.0 — Cold-Start Onboarding, Brownfield One-Way Ratchet & Defect-to-Defense Feedback Loop
 
 - **Cold-Start Onboarding (`skills/adopt-rule0/SKILL.md`, `HARNESS_INTEGRATION.md`, `standards/RULE0.md`):**

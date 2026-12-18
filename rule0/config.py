@@ -215,6 +215,15 @@ class LedgerConfig:
 
 
 @dataclass(frozen=True)
+class SpecConfig:
+    """Declarative Spec-Driven Iterative Development (SDID) settings."""
+
+    spec_dir: str = "spec"
+    ledger_paths: Tuple[str, ...] = ()
+    enforce_graph_imports: bool = False
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     """Top-level parsed repository configuration."""
 
@@ -227,11 +236,23 @@ class ProjectConfig:
     train: TrainConfig = field(default_factory=TrainConfig)
     worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
     ledger: LedgerConfig = field(default_factory=LedgerConfig)
+    spec: SpecConfig = field(default_factory=SpecConfig)
     config_path: Optional[Path] = None
 
 
 _KNOWN_TOP_KEYS = frozenset(
-    {"schema_version", "repo_name", "github_repo", "venv_candidates", "rule0", "queue", "train", "worktree", "ledger"}
+    {
+        "schema_version",
+        "repo_name",
+        "github_repo",
+        "venv_candidates",
+        "rule0",
+        "queue",
+        "train",
+        "worktree",
+        "ledger",
+        "spec",
+    }
 )
 _KNOWN_RULE0_KEYS = frozenset(
     {
@@ -312,6 +333,13 @@ _KNOWN_LEDGER_KEYS = frozenset(
         "vault_root_env_var",
         "mlflow_uri_env_var",
         "provenance_watch_paths",
+    }
+)
+_KNOWN_SPEC_KEYS = frozenset(
+    {
+        "spec_dir",
+        "ledger_paths",
+        "enforce_graph_imports",
     }
 )
 
@@ -622,6 +650,22 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
     )
 
 
+def _parse_spec_section(raw: Mapping[str, Any]) -> SpecConfig:
+    _reject_unknown_keys(raw, _KNOWN_SPEC_KEYS, "spec")
+    defaults = SpecConfig()
+    return SpecConfig(
+        spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
+        if "spec_dir" in raw
+        else defaults.spec_dir,
+        ledger_paths=_require_str_tuple(raw["ledger_paths"], "spec.ledger_paths")
+        if "ledger_paths" in raw
+        else defaults.ledger_paths,
+        enforce_graph_imports=_require_bool(raw["enforce_graph_imports"], "spec.enforce_graph_imports")
+        if "enforce_graph_imports" in raw
+        else defaults.enforce_graph_imports,
+    )
+
+
 def load_config(
     repo_root: Path,
     *,
@@ -700,6 +744,11 @@ def load_config(
         if "ledger" in doc
         else LedgerConfig()
     )
+    spec_cfg = (
+        _parse_spec_section(_require_mapping(doc["spec"], "spec"))
+        if "spec" in doc
+        else SpecConfig()
+    )
 
     return ProjectConfig(
         schema_version=schema_version,
@@ -711,5 +760,6 @@ def load_config(
         train=train_cfg,
         worktree=worktree_cfg,
         ledger=ledger_cfg,
+        spec=spec_cfg,
         config_path=resolved_path,
     )

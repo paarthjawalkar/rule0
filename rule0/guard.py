@@ -814,6 +814,11 @@ def audit_repo_rule0_invariants(
             )
             violations.extend(ratcheted_items)
 
+    if cfg.spec.enforce_graph_imports:
+        from rule0.spec import audit_spec_graph_imports
+
+        violations.extend(audit_spec_graph_imports(root, config=cfg))
+
     if r0.extra_checks_module:
         try:
             plugin = _load_extra_checks_plugin(root, r0.extra_checks_module)

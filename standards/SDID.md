@@ -48,6 +48,7 @@ spec/
   - `tier` (allowlist: `core`, `domain`, `service`, `adapter`, `interface`, `runtime`, `infra`, `data`, `eval`, `tooling`)
   - `purpose` (non-empty string)
   - `depends_on` (list of node IDs), `forbidden_deps` (list of node IDs), `capabilities` (list of `CAP-*` IDs)
+  - `module_globs` *(optional list of repo-relative path globs, e.g. `["backend/app/**"]`)* — bridges `system_graph.json` directly to real Python AST import checking via `rule0/spec.py --check-graph-imports` or `spec.enforce_graph_imports: true` in `.agents/rule0.json` so `forbidden_deps` are enforced automatically on code imports.
 - Invariants: no dangling node IDs, no self-edges, no cycles in `depends_on`, no direct or transitive `depends_on` edge reaching any node in `forbidden_deps`, and symmetric `capabilities` links with `CAP-*.md` (`owner_node`).
 
 ### Layer 2 — `spec/schemas/*.schema.json`
@@ -65,7 +66,11 @@ spec/
 - **Required frontmatter:**
   - `id` (must match filename stem), `title`
   - `status` in `("accepted", "provisional_pending_field_test", "superseded", "rejected")`
-  - `evidence_refs` (non-empty list of ledger `run_id` strings or verified artifact/run references; checked against `--ledger-path` when supplied)
+  - `evidence_refs` (non-empty list of evidence references). Supports typed prefixes so ML/experimental and pure architecture/security ADRs coexist cleanly under `--verify-ledger` / `--ledger-path`:
+    - `run:<run_id>` (or unprefixed `<run_id>`): verified against all configured/supplied JSONL ledgers (supports repeatable `--ledger-path` and glob patterns via `spec.ledger_paths` in `.agents/rule0.json`). An `accepted` decision cannot cite *only* `rejected_dead_end` ledger runs.
+    - `pr:<N>`, `issue:<N>`: positive integer or `owner/repo#N`.
+    - `commit:<sha>`: 7–40 hex characters.
+    - `doc:<rel_path>`, `test:<rel_path>`, `audit:<rel_path>`: must resolve strictly inside `--repo-root` and exist on disk.
   - `reopen_triggers` (non-empty list of concrete, falsifiable conditions that invalidate the decision)
   - `anti_specs` (list of explicitly rejected approaches/parameters that must NOT be rebuilt)
   - `capabilities` (list of `CAP-*` IDs, symmetric with `CAP.decisions`)
@@ -91,7 +96,7 @@ When distilling an existing codebase retroactively into `spec/`, every `CAP-*.md
 ## 5. Cold Clean-Room Rebuild Audit Protocol
 
 Before treating a `spec/` layer as locked:
-1. Run `python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh` (plus `--ledger-path <path>` when an experiment ledger exists).
+1. Run `python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger` (auto-discovering `spec_dir` and `ledger_paths` from `.agents/rule0.json`; add `--check-graph-imports` when nodes declare `module_globs`).
 2. Dispatch a **cold subagent** with read access **strictly limited to `spec/`** (never `src/`, `frontend/`, `scripts/`, or prior conversation context).
 3. Ask the cold subagent to design a clean-room implementation and test plan from `spec/` alone, listing every ambiguity, missing invariant, implicit threshold, or UI framework assumption.
 4. Resolve every gap inside `spec/` (never in chat-only prose) and re-compile the index.

@@ -19,7 +19,7 @@ Execute the Spec-Driven Iterative Development (SDID) two-stroke methodology defi
 
 ## Step 2 — Distill into the 5-Layer Clean-Room `spec/` (Stroke 2)
 
-1. **Architecture (`spec/architecture/system_graph.json`):** Register nodes (`id`, `name`, `tier`, `purpose`, `depends_on`, `forbidden_deps`, `capabilities`) as an acyclic dependency DAG. Enforce architectural boundaries via `forbidden_deps`.
+1. **Architecture (`spec/architecture/system_graph.json`):** Register nodes (`id`, `name`, `tier`, `purpose`, `depends_on`, `forbidden_deps`, `capabilities`, and optional `module_globs`) as an acyclic dependency DAG. Enforce architectural boundaries both on the graph and on real Python AST imports (`--check-graph-imports` / `spec.enforce_graph_imports: true`).
 2. **Schemas (`spec/schemas/*.schema.json`):** Define strict JSON Schemas (`title`, `type`, `properties`) for all cross-node payloads.
 3. **Capabilities (`spec/capabilities/CAP-*.md`):**
    - Separate physics, fail-closed invariants, and **Abstract Operator Affordances** from any concrete UI framework (React, DOM, CLI flags, Godot nodes).
@@ -27,7 +27,7 @@ Execute the Spec-Driven Iterative Development (SDID) two-stroke methodology defi
    - Required headings: `## Purpose & Physics`, `## Fail-Closed Invariants`, `## Abstract Operator Affordances`.
 4. **Decisions & Anti-Specs (`spec/decisions/DEC-*.md`):**
    - Set `status` to one of `accepted`, `provisional_pending_field_test`, `superseded`, or `rejected`.
-   - Populate non-empty `evidence_refs` (ledger `run_id`s) and falsifiable `reopen_triggers`.
+   - Populate non-empty `evidence_refs` using typed prefixes (`run:<run_id>` for ledger runs; `pr:<N>`, `issue:<N>`, `commit:<sha>`, `doc:<path>`, `test:<path>`, `audit:<path>` for non-ML architectural ADRs) and falsifiable `reopen_triggers`. An `accepted` decision cannot cite only `rejected_dead_end` ledger runs.
    - Maintain explicit `anti_specs` for every rejected dead end or superseded heuristic (both in frontmatter and under `## Anti-Specs (Do Not Rebuild)`) so future agents never re-attempt failed experiments.
    - Required headings: `## Context & Evidence`, `## Decision`, `## Anti-Specs (Do Not Rebuild)`.
 5. **Contracts (`spec/contracts/CONTRACT-*.md`):** Document stack-independent wire, safety, timing, and CLI invariants referenced by `CAP-*.md`.
@@ -39,13 +39,13 @@ Execute the Spec-Driven Iterative Development (SDID) two-stroke methodology defi
 Run `rule0/spec.py` against the repository root:
 
 ```bash
-python3 <rule0>/rule0/spec.py --repo-root . --check --ledger-path <ledger.jsonl>
-python3 <rule0>/rule0/spec.py --repo-root . --compile-index
-python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --ledger-path <ledger.jsonl>
+python3 <rule0>/rule0/spec.py --repo-root . --check --verify-ledger
+python3 <rule0>/rule0/spec.py --repo-root . --compile-index --verify-ledger
+python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger --check-graph-imports
 python3 <rule0>/rule0/spec.py --repo-root . --coverage-report --json
 ```
 
-*(Omit `--ledger-path` only if the repository has no experiment ledger yet.)* Fix all validation errors fail-closed before proceeding.
+*(Configure `spec.spec_dir`, `spec.ledger_paths` — exact paths or globs — and `spec.enforce_graph_imports` in `.agents/rule0.json`, or pass repeatable `--ledger-path` flags directly; omit `--verify-ledger` only if the repository has no experiment ledger yet.)* Fix all validation errors fail-closed before proceeding.
 
 ---
 

@@ -11,9 +11,13 @@ Pure Python standard library (`>= 3.12`) enforcing the 5-layer clean-room `spec/
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import dataclass
+import fnmatch
+import glob as globlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -26,6 +30,7 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from rule0.config import ProjectConfig, load_config
 from rule0.ledger import load_ledger_entries
 
 VALID_TIERS: frozenset[str] = frozenset(
@@ -51,6 +56,20 @@ VALID_DECISION_STATUSES: frozenset[str] = frozenset(
         "rejected",
     }
 )
+
+TYPED_EVIDENCE_PREFIXES: Tuple[str, ...] = (
+    "run:",
+    "pr:",
+    "issue:",
+    "commit:",
+    "doc:",
+    "test:",
+    "audit:",
+)
+
+_ISSUE_OR_PR_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#?([1-9][0-9]*)$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:")
 
 CAP_REQUIRED_FRONTMATTER_KEYS: Tuple[str, ...] = (
     "id",
@@ -513,6 +532,11 @@ def _validate_system_graph(
             depends_on = _require_str_list(raw_node["depends_on"], field="depends_on", source=node_src)
             forbidden_deps = _require_str_list(raw_node["forbidden_deps"], field="forbidden_deps", source=node_src)
             capabilities = _require_str_list(raw_node["capabilities"], field="capabilities", source=node_src)
+            module_globs = (
+                _require_str_list(raw_node["module_globs"], field="module_globs", source=node_src)
+                if "module_globs" in raw_node
+                else []
+            )
         except SpecGuardError as exc:
             errors.append(f"[Architecture] {exc}")
             continue
@@ -523,7 +547,7 @@ def _validate_system_graph(
             errors.append(f"[Architecture] {source}: duplicate node id {nid!r}")
             continue
 
-        nodes_by_id[nid] = {
+        node_entry: Dict[str, Any] = {
             "id": nid,
             "name": name,
             "tier": tier,
@@ -532,6 +556,9 @@ def _validate_system_graph(
             "forbidden_deps": forbidden_deps,
             "capabilities": capabilities,
         }
+        if module_globs:
+            node_entry["module_globs"] = module_globs
+        nodes_by_id[nid] = node_entry
 
     for nid, node in sorted(nodes_by_id.items()):
         for dep in node["depends_on"]:
@@ -749,11 +776,71 @@ def _validate_capabilities(
     return caps, contracts
 
 
+def _validate_decision_evidence_refs(
+    *,
+    did: str,
+    rel: str,
+    status: str,
+    evidence_refs: Sequence[str],
+    repo_root: Path,
+    ledger_outcomes: Optional[Mapping[str, Set[str]]],
+    errors: List[str],
+) -> None:
+    cited_ledger_runs: List[str] = []
+    for ref in evidence_refs:
+        if ref.startswith("run:"):
+            run_id = ref[len("run:") :].strip()
+            if not run_id:
+                errors.append(f"[Decisions] {rel}: empty run_id in evidence_ref {ref!r}")
+                continue
+            cited_ledger_runs.append(run_id)
+            if ledger_outcomes is not None and run_id not in ledger_outcomes:
+                errors.append(f"[Decisions] {rel}: evidence_ref {ref!r} (run_id={run_id!r}) not found in ledger(s)")
+        elif ref.startswith(("pr:", "issue:")):
+            prefix, val = ref.split(":", 1)
+            if not _ISSUE_OR_PR_REF_RE.match(val.strip()):
+                errors.append(
+                    f"[Decisions] {rel}: invalid {prefix} evidence_ref {ref!r} (expected positive integer or owner/repo#N)"
+                )
+        elif ref.startswith("commit:"):
+            sha = ref[len("commit:") :].strip()
+            if not _COMMIT_SHA_RE.match(sha):
+                errors.append(f"[Decisions] {rel}: invalid commit evidence_ref {ref!r} (expected 7-40 hex chars)")
+        elif ref.startswith(("doc:", "test:", "audit:")):
+            prefix, rel_target = ref.split(":", 1)
+            rel_target = rel_target.strip()
+            if not rel_target:
+                errors.append(f"[Decisions] {rel}: empty path in {prefix} evidence_ref {ref!r}")
+                continue
+            try:
+                resolved = resolve_inside_root(rel_target, repo_root, field=f"evidence_refs[{prefix}]", source=rel)
+            except SpecGuardError as exc:
+                errors.append(f"[Decisions] {exc}")
+                continue
+            if not resolved.is_file():
+                errors.append(f"[Decisions] {rel}: {prefix} evidence_ref {ref!r} does not exist on disk")
+        else:
+            # Bare unprefixed reference defaults to a ledger run_id for backwards compatibility
+            cited_ledger_runs.append(ref)
+            if ledger_outcomes is not None and ref not in ledger_outcomes:
+                errors.append(f"[Decisions] {rel}: evidence_ref {ref!r} not found in ledger run_ids")
+
+    # Semantic outcome check: an accepted decision citing ledger runs cannot rely solely on rejected_dead_end runs
+    if status == "accepted" and ledger_outcomes is not None and cited_ledger_runs:
+        present_runs = [rid for rid in cited_ledger_runs if rid in ledger_outcomes]
+        if present_runs and all(
+            ledger_outcomes[rid] and ledger_outcomes[rid] <= {"rejected_dead_end"} for rid in present_runs
+        ):
+            errors.append(
+                f"[Decisions] {rel}: accepted decision {did!r} cites only rejected_dead_end ledger run(s): {present_runs}"
+            )
+
+
 def _validate_decisions(
     spec_path: Path,
     repo_root: Path,
     spec_rel: str,
-    ledger_run_ids: Optional[Set[str]],
+    ledger_outcomes: Optional[Mapping[str, Set[str]]],
     errors: List[str],
 ) -> Dict[str, Dict[str, Any]]:
     dec_dir = spec_path / "decisions"
@@ -809,10 +896,15 @@ def _validate_decisions(
                 f"[Decisions] {rel}: invalid status {status!r}; allowed={sorted(VALID_DECISION_STATUSES)}"
             )
 
-        if ledger_run_ids is not None:
-            for ref in evidence_refs:
-                if ref not in ledger_run_ids:
-                    errors.append(f"[Decisions] {rel}: evidence_ref {ref!r} not found in ledger run_ids")
+        _validate_decision_evidence_refs(
+            did=did,
+            rel=rel,
+            status=status,
+            evidence_refs=evidence_refs,
+            repo_root=repo_root,
+            ledger_outcomes=ledger_outcomes,
+            errors=errors,
+        )
 
         for req_h in DEC_REQUIRED_HEADINGS:
             if req_h not in parsed.headings:
@@ -878,16 +970,77 @@ def _validate_cross_links(
                 )
 
 
-def _load_ledger_run_ids(ledger_path: Path, errors: List[str]) -> Optional[Set[str]]:
-    if not ledger_path.is_file():
-        errors.append(f"[Ledger] Ledger file does not exist: {ledger_path}")
+def _resolve_ledger_paths(
+    root: Path,
+    *,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    cfg: Optional[ProjectConfig] = None,
+    errors: List[str],
+) -> Optional[List[Path]]:
+    raw_specs: List[str | Path] = []
+    if ledger_path is not None:
+        raw_specs.append(ledger_path)
+    raw_specs.extend(ledger_paths)
+
+    if not raw_specs and verify_ledger:
+        eff_cfg = cfg if cfg is not None else load_config(root)
+        if eff_cfg.spec.ledger_paths:
+            raw_specs.extend(eff_cfg.spec.ledger_paths)
+        else:
+            raw_specs.append(eff_cfg.ledger.default_ledger_relpath)
+
+    if not raw_specs:
         return None
-    try:
-        rows = load_ledger_entries(ledger_path)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        errors.append(f"[Ledger] Failed reading ledger {ledger_path}: {exc}")
-        return None
-    return {str(row["run_id"]).strip() for row in rows}
+
+    resolved_files: List[Path] = []
+    seen: Set[Path] = set()
+    for raw in raw_specs:
+        raw_str = str(raw)
+        if any(ch in raw_str for ch in ("*", "?", "[")):
+            pattern = raw_str if os.path.isabs(raw_str) else str(root / raw_str)
+            matches = sorted(Path(p).resolve() for p in globlib.glob(pattern, recursive=True) if Path(p).is_file())
+            if not matches:
+                errors.append(f"[Ledger] Ledger glob pattern matched 0 files: {raw_str!r}")
+                continue
+            for m in matches:
+                if m not in seen:
+                    seen.add(m)
+                    resolved_files.append(m)
+        else:
+            cand = Path(raw_str)
+            if not cand.is_absolute():
+                cand = (root / cand).resolve()
+            else:
+                cand = cand.resolve()
+            if not cand.is_file():
+                errors.append(f"[Ledger] Ledger file does not exist: {cand}")
+                continue
+            if cand not in seen:
+                seen.add(cand)
+                resolved_files.append(cand)
+    return resolved_files
+
+
+def _load_ledger_outcomes(ledger_files: Sequence[Path], errors: List[str]) -> Dict[str, Set[str]]:
+    outcomes: Dict[str, Set[str]] = {}
+    for lp in ledger_files:
+        if not lp.is_file():
+            errors.append(f"[Ledger] Ledger file does not exist: {lp}")
+            continue
+        try:
+            rows = load_ledger_entries(lp)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"[Ledger] Failed reading ledger {lp}: {exc}")
+            continue
+        for row in rows:
+            rid = str(row["run_id"]).strip()
+            out_val = str(row.get("outcome") or row.get("status") or "").strip().lower()
+            bucket = outcomes.setdefault(rid, set())
+            if out_val:
+                bucket.add(out_val)
+    return outcomes
 
 
 def _build_coverage(
@@ -934,21 +1087,26 @@ def _build_coverage(
 def validate_spec(
     repo_root: Path,
     *,
-    spec_dir: str = "spec",
+    spec_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
     """Validate all 5 layers of `spec/` fail-closed and return structured spec state."""
     root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
     errors: List[str] = []
 
     try:
-        spec_path = resolve_inside_root(spec_dir, root, field="spec_dir", source="CLI")
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="CLI")
     except SpecGuardError as exc:
         return {
             "ok": False,
             "errors": [f"[SpecDir] {exc}"],
             "repo_root": root.as_posix(),
-            "spec_dir": spec_dir,
+            "spec_dir": eff_spec_dir,
         }
 
     if not spec_path.is_dir():
@@ -960,14 +1118,22 @@ def validate_spec(
         }
 
     spec_rel = spec_path.relative_to(root).as_posix()
-    ledger_run_ids: Optional[Set[str]] = None
-    if ledger_path is not None:
-        ledger_run_ids = _load_ledger_run_ids(Path(ledger_path).resolve(), errors)
+    ledger_files = _resolve_ledger_paths(
+        root,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        cfg=cfg,
+        errors=errors,
+    )
+    ledger_outcomes: Optional[Dict[str, Set[str]]] = (
+        _load_ledger_outcomes(ledger_files, errors) if ledger_files is not None else None
+    )
 
     nodes_by_id = _validate_system_graph(spec_path, root, spec_rel, errors)
     schemas_by_path = _validate_schemas(spec_path, root, spec_rel, errors)
     caps, contracts = _validate_capabilities(spec_path, root, spec_rel, nodes_by_id, schemas_by_path, errors)
-    decs = _validate_decisions(spec_path, root, spec_rel, ledger_run_ids, errors)
+    decs = _validate_decisions(spec_path, root, spec_rel, ledger_outcomes, errors)
 
     contracts_dir = spec_path / "contracts"
     if contracts_dir.exists() or contracts_dir.is_symlink():
@@ -1157,11 +1323,21 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
 def compile_index(
     repo_root: Path,
     *,
-    spec_dir: str = "spec",
+    spec_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
     """Validate `spec/` and deterministically write `spec/spec_graph.json` and `spec/SPEC_INDEX.md`."""
-    validated = validate_spec(repo_root, spec_dir=spec_dir, ledger_path=ledger_path)
+    validated = validate_spec(
+        repo_root,
+        spec_dir=spec_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=config,
+    )
     if not validated["ok"]:
         return {"ok": False, "errors": validated["errors"], "written": []}
 
@@ -1190,11 +1366,21 @@ def compile_index(
 def check_index_fresh(
     repo_root: Path,
     *,
-    spec_dir: str = "spec",
+    spec_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
     """Fail closed if `spec/spec_graph.json` or `spec/SPEC_INDEX.md` is missing or stale."""
-    validated = validate_spec(repo_root, spec_dir=spec_dir, ledger_path=ledger_path)
+    validated = validate_spec(
+        repo_root,
+        spec_dir=spec_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=config,
+    )
     if not validated["ok"]:
         return {"ok": False, "errors": validated["errors"], "stale_files": []}
 
@@ -1230,28 +1416,231 @@ def check_index_fresh(
     return {"ok": not errors, "errors": errors, "stale_files": stale}
 
 
+def _match_module_glob(rel_posix: str, pattern: str) -> bool:
+    norm = rel_posix.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/").strip().lstrip("./")
+    if not pat:
+        return False
+    if pat.endswith("/**"):
+        prefix = pat[:-3].rstrip("/")
+        return norm == prefix or norm.startswith(prefix + "/")
+    if "**" in pat:
+        regex = "^" + re.escape(pat).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") + "$"
+        return bool(re.match(regex, norm))
+    return fnmatch.fnmatch(norm, pat)
+
+
+def _walk_spec_py_files(base_dir: Path, skip_dirs: Set[str]) -> List[Path]:
+    found: List[Path] = []
+    if not base_dir.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in skip_dirs and not (Path(dirpath) / d).is_symlink()
+        )
+        for fn in sorted(filenames):
+            if fn.endswith(".py"):
+                cand = Path(dirpath) / fn
+                if not cand.is_symlink():
+                    found.append(cand)
+    return found
+
+
+def _module_to_candidate_relpaths(mod_name: str) -> Tuple[str, ...]:
+    parts = [p for p in mod_name.split(".") if p]
+    if not parts:
+        return ()
+    joined = "/".join(parts)
+    return (f"{joined}.py", f"{joined}/__init__.py")
+
+
+def _resolve_relative_import_module(file_rel_posix: str, level: int, module: Optional[str]) -> str:
+    parts = file_rel_posix.replace("\\", "/").split("/")
+    if not parts:
+        return module or ""
+    pkg_parts = parts[:-1]
+    if level > 1:
+        trim = level - 1
+        pkg_parts = pkg_parts[:-trim] if trim <= len(pkg_parts) else []
+    if module:
+        return ".".join([*pkg_parts, module]) if pkg_parts else module
+    return ".".join(pkg_parts)
+
+
+def audit_spec_graph_imports(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+) -> List[str]:
+    """Enforce `spec/architecture/system_graph.json` `forbidden_deps` against real Python AST imports.
+
+    Nodes with `module_globs` map source files under `config.rule0.scan_dirs` to architectural nodes.
+    Any Python import from a file owned by node A into a module owned by node B where B is in A's
+    `forbidden_deps` fails closed unless annotated with `# rule0-ok:`.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    errors: List[str] = []
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="graph_imports")
+    except SpecGuardError as exc:
+        return [f"[SpecGraphImports] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecGraphImports] Spec directory does not exist: {eff_spec_dir}"]
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    nodes_by_id = _validate_system_graph(spec_path, root, spec_rel, errors)
+    if errors:
+        return errors
+
+    node_globs: Dict[str, Tuple[str, ...]] = {
+        nid: tuple(node.get("module_globs") or ())
+        for nid, node in nodes_by_id.items()
+        if node.get("module_globs")
+    }
+    if not node_globs:
+        return []
+
+    def _matching_nodes(rel_posix: str) -> Set[str]:
+        matched: Set[str] = set()
+        for nid, globs in node_globs.items():
+            if any(_match_module_glob(rel_posix, g) for g in globs):
+                matched.add(nid)
+        return matched
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    seen: Set[Path] = set()
+    py_files: List[Path] = []
+    for raw_dir in cfg.rule0.scan_dirs:
+        base = (root / raw_dir).resolve()
+        if base.is_file() and base.suffix == ".py" and base not in seen:
+            seen.add(base)
+            py_files.append(base)
+        elif base.is_dir():
+            for fp in _walk_spec_py_files(base, skip_dirs):
+                if fp not in seen:
+                    seen.add(fp)
+                    py_files.append(fp)
+
+    violations: List[str] = []
+    for fp in sorted(py_files):
+        rel = fp.relative_to(root).as_posix()
+        src_nodes = _matching_nodes(rel)
+        if not src_nodes:
+            continue
+        forbidden_targets: Dict[str, Set[str]] = {}
+        for sn in src_nodes:
+            fdeps = set(nodes_by_id[sn].get("forbidden_deps") or ())
+            if fdeps:
+                forbidden_targets[sn] = fdeps
+        if not forbidden_targets:
+            continue
+
+        text = fp.read_text(encoding="utf-8-sig", errors="replace")
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            violations.append(f"[SpecGraphImports] SyntaxError in {rel}:{exc.lineno}: {exc.msg}")
+            continue
+
+        for node in ast.walk(tree):
+            imported_mods: List[Tuple[int, str]] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_mods.append((node.lineno, alias.name))
+            elif isinstance(node, ast.ImportFrom):
+                lvl = int(getattr(node, "level", 0) or 0)
+                base_mod = (
+                    _resolve_relative_import_module(rel, lvl, node.module)
+                    if lvl > 0
+                    else (node.module or "")
+                )
+                if base_mod:
+                    imported_mods.append((node.lineno, base_mod))
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_mods.append((node.lineno, f"{base_mod}.{alias.name}"))
+
+            for lineno, mod in imported_mods:
+                line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                if _RULE0_OK_RE.search(line_txt):
+                    continue
+                dst_nodes: Set[str] = set()
+                for cand_rel in _module_to_candidate_relpaths(mod):
+                    dst_nodes.update(_matching_nodes(cand_rel))
+                if not dst_nodes:
+                    continue
+                for sn, fdeps in sorted(forbidden_targets.items()):
+                    hit_nodes = sorted(dst_nodes & fdeps)
+                    for dn in hit_nodes:
+                        msg = (
+                            f"[SpecForbiddenImport] {rel}:{lineno} (node '{sn}') imports `{mod}` "
+                            f"(node '{dn}'), which is forbidden by {spec_rel}/architecture/system_graph.json"
+                        )
+                        if msg not in violations:
+                            violations.append(msg)
+
+    return violations
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="rule0 Spec-Driven Iterative Development (SDID) Guard & Index Compiler")
     parser.add_argument("--repo-root", type=str, default=".", help="Target repository root")
-    parser.add_argument("--spec-dir", type=str, default="spec", help="Spec directory relative to --repo-root")
+    parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json")
+    parser.add_argument(
+        "--spec-dir",
+        type=str,
+        default=None,
+        help="Spec directory relative to --repo-root (default: from rule0.json or 'spec')",
+    )
     parser.add_argument("--check", action="store_true", help="Validate all 5 clean-room spec layers fail-closed")
     parser.add_argument("--compile-index", action="store_true", help="Write spec_graph.json and SPEC_INDEX.md")
     parser.add_argument("--check-index-fresh", action="store_true", help="Verify compiled index files match spec/")
-    parser.add_argument("--ledger-path", type=str, default=None, help="Optional JSONL experiment ledger path")
+    parser.add_argument(
+        "--ledger-path",
+        action="append",
+        default=[],
+        help="JSONL experiment ledger path or glob (repeatable)",
+    )
+    parser.add_argument(
+        "--verify-ledger",
+        action="store_true",
+        help="Auto-discover ledger path(s) from .agents/rule0.json (spec.ledger_paths or ledger.default_ledger_relpath)",
+    )
+    parser.add_argument(
+        "--check-graph-imports",
+        action="store_true",
+        help="Enforce system_graph.json forbidden_deps against Python AST imports using node module_globs",
+    )
     parser.add_argument("--coverage-report", action="store_true", help="Report reconstructed source_issues/source_prs")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
 
-    if not any([args.check, args.compile_index, args.check_index_fresh, args.coverage_report]):
-        parser.error("Specify at least one action: --check, --compile-index, --check-index-fresh, or --coverage-report")
+    if not any(
+        [args.check, args.compile_index, args.check_index_fresh, args.coverage_report, args.check_graph_imports]
+    ):
+        parser.error(
+            "Specify at least one action: --check, --compile-index, --check-index-fresh, --coverage-report, or --check-graph-imports"
+        )
 
     root = Path(args.repo_root).resolve()
-    ledger = Path(args.ledger_path).resolve() if args.ledger_path else None
+    cfg = load_config(root, config_path=Path(args.config) if args.config else None)
+    eff_spec_dir = args.spec_dir if args.spec_dir is not None else cfg.spec.spec_dir
     exit_code = 0
     json_payload: Dict[str, Any] = {"ok": True}
 
     if args.check or args.coverage_report:
-        res = validate_spec(root, spec_dir=args.spec_dir, ledger_path=ledger)
+        res = validate_spec(
+            root,
+            spec_dir=eff_spec_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+        )
         if not res["ok"]:
             exit_code = 1
         if args.check:
@@ -1291,7 +1680,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
 
     if args.compile_index:
-        comp = compile_index(root, spec_dir=args.spec_dir, ledger_path=ledger)
+        comp = compile_index(
+            root,
+            spec_dir=eff_spec_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+        )
         if not comp["ok"]:
             exit_code = 1
         if args.json:
@@ -1304,7 +1699,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"SPEC VIOLATION: {err}")
 
     if args.check_index_fresh:
-        fresh = check_index_fresh(root, spec_dir=args.spec_dir, ledger_path=ledger)
+        fresh = check_index_fresh(
+            root,
+            spec_dir=eff_spec_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            config=cfg,
+        )
         if not fresh["ok"]:
             exit_code = 1
         if args.json:
@@ -1315,6 +1716,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 for err in fresh["errors"]:
                     print(f"INDEX STALE: {err}")
+
+    if args.check_graph_imports:
+        gi_violations = audit_spec_graph_imports(root, spec_dir=eff_spec_dir, config=cfg)
+        if gi_violations:
+            exit_code = 1
+        if args.json:
+            json_payload["check_graph_imports"] = {"ok": not gi_violations, "violations": gi_violations}
+        else:
+            if not gi_violations:
+                print(f"OK: 0 spec forbidden_deps import violations in {root}")
+            else:
+                for v in gi_violations:
+                    print(f"SPEC VIOLATION: {v}")
 
     if args.json:
         json_payload["ok"] = exit_code == 0

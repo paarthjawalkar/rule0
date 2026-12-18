@@ -9,9 +9,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from rule0.guard import audit_repo_rule0_invariants
 from rule0.ledger import upsert_experiment_run
 from rule0.spec import (
     SpecGuardError,
+    audit_spec_graph_imports,
     check_index_fresh,
     compile_index,
     main as spec_guard_main,
@@ -481,6 +483,181 @@ class TestSpecGuard(unittest.TestCase):
             rc, out = _run_cli(["--repo-root", str(root), "--check", "--ledger-path", str(ledger), "--json"])
             self.assertEqual(rc, 0, out)
             self.assertTrue(json.loads(out)["ok"])
+
+    def test_v050_multi_ledger_globs_config_discovery_typed_refs_and_dead_end_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=False)
+            (root / ".agents").mkdir(exist_ok=True)
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs" / "architecture_note.md").write_text("# Note\n", encoding="utf-8")
+
+            # Two separate suite ledgers discovered via glob in .agents/rule0.json
+            l1 = root / "data" / "eval" / "suite_a" / "experiment_ledger.jsonl"
+            l2 = root / "data" / "eval" / "suite_b" / "experiment_ledger.jsonl"
+            l1.parent.mkdir(parents=True)
+            l2.parent.mkdir(parents=True)
+            l1.write_text(
+                json.dumps({"run_id": "run-watchdog-01", "outcome": "promoted", "timestamp_utc": "2026-01-01T00:00:00Z"}) + "\n",
+                encoding="utf-8",
+            )
+            l2.write_text(
+                json.dumps({"run_id": "run-median-deadend", "outcome": "rejected_dead_end", "timestamp_utc": "2026-01-02T00:00:00Z"}) + "\n"
+                + json.dumps({"run_id": "run-suite-b-win", "outcome": "promoted", "timestamp_utc": "2026-01-03T00:00:00Z"}) + "\n",
+                encoding="utf-8",
+            )
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "spec": {
+                            "spec_dir": "spec",
+                            "ledger_paths": ["data/eval/*/experiment_ledger.jsonl"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Update DEC-001 to mix typed run:, pr:, issue:, commit:, and doc: refs across both ledgers
+            dec1 = root / "spec" / "decisions" / "DEC-001.md"
+            dec1.write_text(
+                "---\n"
+                "id: DEC-001\n"
+                "title: Watchdog & Architecture Decision\n"
+                "status: accepted\n"
+                "evidence_refs:\n"
+                "  - run:run-watchdog-01\n"
+                "  - run:run-suite-b-win\n"
+                "  - pr:42\n"
+                "  - issue:12\n"
+                "  - commit:abcdef1234\n"
+                "  - doc:docs/architecture_note.md\n"
+                "reopen_triggers: [latency > 500ms]\n"
+                "anti_specs: [never skip watchdog]\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: [12]\n"
+                "source_prs: [42]\n"
+                "---\n"
+                "## Context & Evidence\nMulti-suite + arch.\n"
+                "## Decision\nEnforce watchdog.\n"
+                "## Anti-Specs (Do Not Rebuild)\nNo silent pass.\n",
+                encoding="utf-8",
+            )
+
+            # 1. --verify-ledger auto-discovers both ledgers via glob and passes
+            res_ok = validate_spec(root, verify_ledger=True)
+            self.assertTrue(res_ok["ok"], res_ok["errors"])
+            rc, out = _run_cli(["--repo-root", str(root), "--check", "--verify-ledger"])
+            self.assertEqual(rc, 0, out)
+
+            # 2. Invalid typed refs (bad pr, bad commit, traversal doc) fail closed
+            dec1.write_text(
+                dec1.read_text(encoding="utf-8")
+                .replace("pr:42", "pr:notanumber")
+                .replace("commit:abcdef1234", "commit:xyz")
+                .replace("doc:docs/architecture_note.md", "doc:../escape.md"),
+                encoding="utf-8",
+            )
+            res_bad_refs = validate_spec(root, verify_ledger=True)
+            self.assertFalse(res_bad_refs["ok"])
+            joined_bad = "\n".join(res_bad_refs["errors"])
+            self.assertIn("invalid pr evidence_ref", joined_bad)
+            self.assertIn("invalid commit evidence_ref", joined_bad)
+            self.assertIn("escapes repo_root", joined_bad)
+
+            # 3. Accepted decision citing ONLY rejected_dead_end run fails closed
+            dec1.write_text(
+                "---\n"
+                "id: DEC-001\n"
+                "title: Bad Accepted Dead-End\n"
+                "status: accepted\n"
+                "evidence_refs: [run:run-median-deadend]\n"
+                "reopen_triggers: [new sensor]\n"
+                "anti_specs: [none]\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: [12]\n"
+                "source_prs: [42]\n"
+                "---\n"
+                "## Context & Evidence\nDead end.\n"
+                "## Decision\nOops.\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            res_dead = validate_spec(root, verify_ledger=True)
+            self.assertFalse(res_dead["ok"])
+            self.assertIn("cites only rejected_dead_end", "\n".join(res_dead["errors"]))
+
+            # 4. Glob matching 0 files fails closed
+            res_empty_glob = validate_spec(root, ledger_paths=["data/nonexistent/*.jsonl"])
+            self.assertFalse(res_empty_glob["ok"])
+            self.assertIn("matched 0 files", "\n".join(res_empty_glob["errors"]))
+
+    def test_v050_system_graph_forbidden_deps_ast_import_bridge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=False)
+            (root / ".agents").mkdir(exist_ok=True)
+            (root / "src" / "api" / "routes").mkdir(parents=True)
+            (root / "src" / "offline").mkdir(parents=True)
+            (root / "src" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "api" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "api" / "routes" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "offline" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "offline" / "trainer.py").write_text("EPOCHS = 10\n", encoding="utf-8")
+            (root / "src" / "api" / "clean.py").write_text("OK = True\n", encoding="utf-8")
+
+            # Add module_globs + forbidden_deps to system_graph.json
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph["nodes"][0]["module_globs"] = ["src/api/**"]
+            graph["nodes"][0]["forbidden_deps"] = ["NODE-OFFLINE"]
+            graph["nodes"].append(
+                {
+                    "id": "NODE-OFFLINE",
+                    "name": "Offline Trainer",
+                    "tier": "eval",
+                    "purpose": "Offline GPU training only",
+                    "depends_on": [],
+                    "forbidden_deps": [],
+                    "capabilities": [],
+                    "module_globs": ["src/offline/**"],
+                }
+            )
+            graph_path.write_text(json.dumps(graph, indent=2), encoding="utf-8")
+
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src"], "strict_src_dirs": ["src"]},
+                        "spec": {"spec_dir": "spec", "enforce_graph_imports": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Clean repo passes both spec --check-graph-imports and guard.py
+            self.assertEqual(audit_spec_graph_imports(root), [])
+            self.assertEqual(audit_repo_rule0_invariants(root, use_cache=False), [])
+
+            # Introduce forbidden absolute + relative imports + an explicit # rule0-ok: exception
+            (root / "src" / "api" / "bad_abs.py").write_text("from src.offline import trainer\n", encoding="utf-8")
+            (root / "src" / "api" / "routes" / "bad_rel.py").write_text("from ...offline import trainer\n", encoding="utf-8")
+            (root / "src" / "api" / "allowed.py").write_text("import src.offline.trainer  # rule0-ok: admin CLI bridge\n", encoding="utf-8")
+
+            gi_v = audit_spec_graph_imports(root)
+            joined = "\n".join(gi_v)
+            self.assertIn("[SpecForbiddenImport]", joined)
+            self.assertIn("src/api/bad_abs.py", joined)
+            self.assertIn("src/api/routes/bad_rel.py", joined)
+            self.assertNotIn("src/api/allowed.py", joined)
+
+            # CLI exit code is 1 and guard.py enforces it automatically via spec.enforce_graph_imports
+            rc, _out = _run_cli(["--repo-root", str(root), "--check-graph-imports"])
+            self.assertEqual(rc, 1)
+            guard_v = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[SpecForbiddenImport]" in v for v in guard_v))
 
 
 if __name__ == "__main__":

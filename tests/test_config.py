@@ -135,6 +135,43 @@ class TestConfig(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(root, require_config=True)
 
+    def test_v050_spec_section_parsing_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.parent.mkdir(parents=True)
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "spec": {
+                            "spec_dir": "custom_spec",
+                            "ledger_paths": ["data/eval/*/experiment_ledger.jsonl", "experiments/ledger.jsonl"],
+                            "enforce_graph_imports": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(root, require_config=True)
+            self.assertEqual(cfg.spec.spec_dir, "custom_spec")
+            self.assertEqual(
+                cfg.spec.ledger_paths,
+                ("data/eval/*/experiment_ledger.jsonl", "experiments/ledger.jsonl"),
+            )
+            self.assertTrue(cfg.spec.enforce_graph_imports)
+
+            for bad_spec in (
+                {"unknown_key": 1},
+                {"enforce_graph_imports": "yes"},
+                {"ledger_paths": "not-a-list"},
+                {"spec_dir": ""},
+            ):
+                cfg_path.write_text(json.dumps({"schema_version": "1.0", "spec": bad_spec}), encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    load_config(root, require_config=True)
+
 
 if __name__ == "__main__":
     unittest.main()
