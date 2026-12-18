@@ -274,7 +274,7 @@ def scan_python_file(
     cfg: ProjectConfig,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Scan a single Python source file for Rule 0 AST findings."""
-    text = py_path.read_text(encoding="utf-8", errors="replace")
+    text = py_path.read_text(encoding="utf-8-sig", errors="replace")
     lines = text.splitlines()
     tree = ast.parse(text, filename=rel_posix)
 

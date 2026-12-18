@@ -362,6 +362,18 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 check_bundle_airgap(root / "nonexistent.tar.gz")
 
+    def test_utf8_bom_python_file_scans_without_syntax_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"scan_dirs": ["src"], "strict_src_dirs": ["src"]}}),
+                encoding="utf-8",
+            )
+            (root / "src" / "bom_mod.py").write_bytes(b"\xef\xbb\xbf\"\"\"BOM docstring.\"\"\"\nVALUE = 1\n")
+            self.assertEqual(audit_repo_rule0_invariants(root, use_cache=False), [])
+
 
 if __name__ == "__main__":
     unittest.main()

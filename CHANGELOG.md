@@ -2,6 +2,13 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.3.2 — Vendor-Neutral Adapter & UTF-8 BOM Support
+
+- **Vendor-Neutral Antigravity Adapter (`adapters/antigravity/`, `README.md`, `HARNESS_INTEGRATION.md`):**
+  - Removed hardcoded personal/vendor-specific model restrictions from `adapters/antigravity/rules/AGENTS.md` and `adapters/antigravity/skills/start-sdlc-session/SKILL.md` so consumers configure model preferences strictly in their own user/workspace rules.
+- **UTF-8 BOM Support (`rule0/guard.py`):**
+  - Switched `scan_python_file()` to `encoding="utf-8-sig"` so Windows UTF-8 BOM-prefixed `.py` files parse cleanly without false `SyntaxError` findings.
+
 ## 0.3.1 — Dev-Governance Air-Gap, Clean-Submodule Teardown & Min Python Version
 
 - **Dev-Governance Air-Gap Enforcement (`rule0/guard.py`, `rule0/config.py`, `standards/RULE0.md`, `HARNESS_INTEGRATION.md`):**

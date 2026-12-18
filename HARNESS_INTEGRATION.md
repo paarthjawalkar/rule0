@@ -40,7 +40,7 @@ Plus reference `.rule0/enforcement/github-actions/rule0-ci.yml` from `.github/wo
 | **Evidence-Backed SDD spec guard** | `rule0/spec.py` + `standards/EVIDENCE_BACKED_SDD.md` | Validates clean-room `spec/` DAG, schemas, capabilities, decisions, and compiled indexes deterministically. |
 | **Cold-context diff review** | `skills/rule0-diff-audit/SKILL.md` | Dispatch via whatever fresh-context mechanism the harness offers (read-only subagent, second review session, or PR review bot). |
 | **Parallel multi-worker SDLC** | `standards/WORK_QUEUE_AND_TRAIN.md` + `skills/work-queue/SKILL.md` | Stateless remote cloud sessions (Devin, Antigravity Cloud, Codex Cloud) pull `greenlit:cloud` / `greenlit:cloud-draft` issues and open PRs targeting `integrate/train`. |
-| **Harness-native extras** | `adapters/<harness>/` | Optional. Currently ships [`adapters/antigravity/`](adapters/antigravity/) for Antigravity lifecycle hooks (`PreInvocation`/`PreToolUse`/`Stop`), plugin manifest, Gemini-only policy, and `/swarm` Mode A orchestration. |
+| **Harness-native extras** | `adapters/<harness>/` | Optional. Currently ships [`adapters/antigravity/`](adapters/antigravity/) for Antigravity lifecycle hooks (`PreInvocation`/`PreToolUse`/`Stop`), plugin manifest, and `/swarm` Mode A orchestration. |
 
 ---
 

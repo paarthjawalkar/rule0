@@ -1,6 +1,6 @@
 ---
 name: start-sdlc-session
-description: Antigravity Option A single-session `/swarm` Coordinator boot sequence for rolling-train SDLC sprints (read-only coordinator, decision concierge, disjoint `share` workers, `--no-ff` merge train, Gemini-only tiering).
+description: Antigravity Option A single-session `/swarm` Coordinator boot sequence for rolling-train SDLC sprints (read-only coordinator, decision concierge, disjoint `share` workers, `--no-ff` merge train, tiered model routing).
 ---
 
 # Start an SDLC Session — Antigravity `/swarm` Adapter (`start-sdlc-session`)
@@ -14,7 +14,7 @@ If running inside a stateless remote sandbox without local multi-worktree `/swar
 ## Six Hard Invariants
 
 1. **Read-Only Coordinator & Non-Blocking UI:** `@coordinator` never edits repository code directly, loads `swarm_pane`, and **never** calls `swarm_wait` after sending a user-facing reply (ending the turn cleanly keeps the chat UI responsive while board `@mentions` still wake it).
-2. **Gemini-Only Model Tiering:** Never select, spawn, or switch any member or subagent to Claude (`claude-*`). Use medium Gemini for `@decision`, `@merge-train`, and `XS` workers, and high Gemini for `@coordinator`, `S`/`M`/`L`/ML workers, and conflict escalations.
+2. **User Model Policy & Tiering:** Strictly respect any user-configured global or workspace model policy. Use a lighter/faster model tier for `@decision`, `@merge-train`, and `XS` workers, and a higher-capability tier for `@coordinator`, `S`/`M`/`L`/ML workers, and conflict escalations.
 3. **Rolling `--no-ff` Train (`origin/integrate/train`):** Merge via `--no-ff` (never `--squash`), respect the Drift Cap (`queue.drift_cap_prs`, default `15` PRs or `3` batches), and hold `origin/main` promotions, Dependabot closures, tags, and deploys behind explicit user sign-off.
 4. **Cross-Platform CLI Parity:** Detect OS in Step 0 and use the repository's POSIX vs. PowerShell commands consistently.
 5. **Context & Quota Efficiency:** Zero `"standing by"`/ack-only board chatter (idle members sleep silently via `swarm_wait(mentions_only=True)`), rotate `worker-<k>` sessions every `1–2` PRs (or after any `M`/`L`/ML task), and run the repo's worktree cleanup hook **before** `swarm(action="kill")`.
