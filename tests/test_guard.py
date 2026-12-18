@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import zipfile
 
 from rule0.guard import (
     audit_diff_rule0_invariants,
     audit_repo_rule0_invariants,
+    check_bundle_airgap,
     check_pr_integration_command_guard,
     classify_release_cmd,
     handle_hook_payload,
@@ -270,6 +273,94 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             is_mut, force_full, _ = classify_release_cmd("git merge --ff-only origin/main", root, root)
             self.assertTrue(is_mut)
             self.assertFalse(force_full)
+
+    def test_runtime_airgap_dockerignore_and_min_python_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / "scripts").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src", "scripts"],
+                            "strict_src_dirs": ["src"],
+                            "check_runtime_airgap": True,
+                            "check_dockerignore_airgap": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Runtime code importing rule0 MUST fail; # rule0-ok: opt-out and scripts/ MUST pass
+            (root / "src" / "bad_imp.py").write_text("import rule0\nfrom rule0.ledger import append_run\n", encoding="utf-8")
+            (root / "src" / "allowed_imp.py").write_text("import rule0  # rule0-ok: dev CLI bridge\n", encoding="utf-8")
+            (root / "scripts" / "dev_tool.py").write_text("from rule0.config import load_config\n", encoding="utf-8")
+            (root / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+
+            violations = audit_repo_rule0_invariants(root, use_cache=False)
+            joined = "\n".join(violations)
+            self.assertIn("[RuntimeAirgap]", joined)
+            self.assertIn("src/bad_imp.py", joined)
+            self.assertNotIn("src/allowed_imp.py", joined)
+            self.assertNotIn("scripts/dev_tool.py", joined)
+            self.assertIn("[DockerignoreAirgap]", joined)
+
+            # Adding .dockerignore with all default forbidden_runtime_prefixes clears [DockerignoreAirgap]
+            (root / ".dockerignore").write_text(".rule0/\n.agents/\ndocs/agents/\n", encoding="utf-8")
+            violations2 = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertFalse(any("[DockerignoreAirgap]" in v for v in violations2))
+
+            # min_python_version fail-closed enforcement
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"min_python_version": [99, 0]}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                audit_repo_rule0_invariants(root, use_cache=False)
+
+    def test_check_bundle_airgap_dir_tar_and_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Directory check
+            clean_dir = root / "clean_bundle"
+            (clean_dir / "app").mkdir(parents=True)
+            (clean_dir / "app" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+            self.assertEqual(check_bundle_airgap(clean_dir), [])
+
+            dirty_dir = root / "dirty_bundle"
+            (dirty_dir / ".rule0" / "rule0").mkdir(parents=True)
+            (dirty_dir / ".rule0" / "rule0" / "guard.py").write_text("x=1\n", encoding="utf-8")
+            (dirty_dir / ".agents").mkdir(parents=True)
+            (dirty_dir / ".agents" / "rule0.json").write_text("{}\n", encoding="utf-8")
+            dir_v = check_bundle_airgap(dirty_dir)
+            self.assertTrue(any(".rule0/rule0/guard.py" in v for v in dir_v))
+            self.assertTrue(any(".agents/rule0.json" in v for v in dir_v))
+            self.assertTrue(all("[BundleAirgap]" in v for v in dir_v))
+
+            # 2. Tarball check
+            tar_path = root / "bundle.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                tf.add(clean_dir / "app" / "main.py", arcname="app/main.py")
+                tf.add(dirty_dir / ".rule0" / "rule0" / "guard.py", arcname=".rule0/rule0/guard.py")
+            tar_v = check_bundle_airgap(tar_path)
+            self.assertEqual(len(tar_v), 1)
+            self.assertIn(".rule0/rule0/guard.py", tar_v[0])
+
+            # 3. Zip check
+            zip_path = root / "bundle.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("app/main.py", "print('ok')\n")
+                zf.writestr("docs/agents/internal.md", "# internal\n")
+            zip_v = check_bundle_airgap(zip_path)
+            self.assertEqual(len(zip_v), 1)
+            self.assertIn("docs/agents/internal.md", zip_v[0])
+
+            # 4. Missing target fails closed
+            with self.assertRaises(FileNotFoundError):
+                check_bundle_airgap(root / "nonexistent.tar.gz")
 
 
 if __name__ == "__main__":

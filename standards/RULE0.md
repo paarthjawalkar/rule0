@@ -12,6 +12,7 @@
 4. **Weakened Tests:** Relaxing tolerances, skipping real integration assertions, or mocking away failures to make a broken check pass.
 5. **Silent Corrupt State on Destructive Paths:** Returning empty protection sets or silently skipping corrupt manifests, SQLite databases, or safety configs during destructive cleanup or release operations.
 6. **Point-Fix Config Laundering:** Moving hand-typed point-fix lists into YAML/JSON to hide hardcoding instead of deriving data cleanly from canonical sources.
+7. **Dev-Governance Runtime Leakage (Air-Gap):** Importing `rule0` inside production serving code (`strict_src_dirs`) or shipping `.rule0/`, `.agents/`, or `docs/agents/` inside production deploy bundles, container images, or release archives (`rule0/guard.py --check-bundle`).
 
 ---
 

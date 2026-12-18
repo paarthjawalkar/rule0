@@ -231,6 +231,23 @@ def load_protected_conversation_workspaces(
         conn.close()
 
 
+def _worktree_has_submodules(wt_path: Path) -> bool:
+    """Return True when a linked worktree tracks `.gitmodules` or has a worktree admin `modules/` dir."""
+    if not wt_path.is_dir():
+        return False
+    if (wt_path / ".gitmodules").is_file():
+        return True
+    git_file = wt_path / ".git"
+    if git_file.is_file():
+        lines = git_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        if lines and lines[0].strip().lower().startswith("gitdir:"):
+            raw = lines[0].split(":", 1)[1].strip()
+            gitdir = Path(raw) if Path(raw).is_absolute() else (wt_path / raw).resolve()
+            if (gitdir / "modules").is_dir():
+                return True
+    return False
+
+
 def _parse_worktrees(primary_repo: Path) -> List[Dict[str, str]]:
     proc = _run(["git", "-C", str(primary_repo), "worktree", "list", "--porcelain"])
     if proc.returncode != 0:
@@ -287,7 +304,18 @@ def collect_audit(
         exists = wt_path.is_dir()
         is_dirty = False
         if exists:
-            st = _run(["git", "-c", "core.longpaths=true", "-C", str(wt_path), "status", "--porcelain"])
+            st = _run(
+                [
+                    "git",
+                    "-c",
+                    "core.longpaths=true",
+                    "-C",
+                    str(wt_path),
+                    "status",
+                    "--porcelain",
+                    "--ignore-submodules=none",
+                ]
+            )
             is_dirty = (st.returncode != 0) or bool(st.stdout.strip())
         is_merged = bool(head) and (
             _run(["git", "-C", str(primary_repo), "merge-base", "--is-ancestor", head, merge_target]).returncode == 0
@@ -413,7 +441,39 @@ def apply_cleanup(
             if build_failed:
                 continue
 
-            rm_proc = _run(["git", "-c", "core.longpaths=true", "-C", str(primary_repo), "worktree", "remove", str(wt_path)])
+            has_submodules = _worktree_has_submodules(wt_path)
+            if has_submodules:
+                sub_st = _run(
+                    [
+                        "git",
+                        "-c",
+                        "core.longpaths=true",
+                        "-C",
+                        str(wt_path),
+                        "status",
+                        "--porcelain",
+                        "--ignore-submodules=none",
+                    ]
+                )
+                if sub_st.returncode != 0 or sub_st.stdout.strip():
+                    errors.append(
+                        f"Fail-closed: refusing to remove worktree with dirty/unverified submodule state: {wt_path}"
+                    )
+                    continue
+                deinit_proc = _run(["git", "-C", str(wt_path), "submodule", "deinit", "--all"], timeout=45.0)
+                if deinit_proc.returncode != 0:
+                    errors.append(
+                        f"Fail-closed: git submodule deinit --all failed for {wt_path}: {deinit_proc.stderr.strip()}"
+                    )
+                    continue
+
+            rm_cmd = ["git", "-c", "core.longpaths=true", "-C", str(primary_repo), "worktree", "remove"]
+            if has_submodules:
+                # Git refuses plain `worktree remove` whenever the worktree admin dir holds a `modules/` dir,
+                # even after clean deinit; only allow `--force` once clean status + deinit succeeded above.
+                rm_cmd.append("--force")
+            rm_cmd.append(str(wt_path))
+            rm_proc = _run(rm_cmd)
             if rm_proc.returncode != 0:
                 errors.append(f"git worktree remove failed for {wt_path}: {rm_proc.stderr.strip()}")
                 continue

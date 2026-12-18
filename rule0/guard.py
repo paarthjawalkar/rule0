@@ -20,7 +20,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+import zipfile
 
 sys.dont_write_bytecode = True
 
@@ -29,7 +31,7 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from rule0.config import ProjectConfig, ConfigError, load_config
+from rule0.config import ConfigError, DEFAULT_FORBIDDEN_RUNTIME_PREFIXES, ProjectConfig, load_config
 
 _RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
 _ABS_PATH_RE = re.compile(r"(?i)(?:(?<![A-Za-z0-9_])[A-Z]:\\|/Users/|/home/)")  # rule0-ok: rule0 absolute-path detector regex
@@ -284,6 +286,7 @@ def scan_python_file(
     auto_defaults: List[Dict[str, Any]] = []
     priv_imports: List[Dict[str, Any]] = []
     hardcoded_paths: List[Dict[str, Any]] = []
+    runtime_airgap: List[Dict[str, Any]] = []
     inline_vocabs: List[Dict[str, Any]] = []
 
     parent_map: Dict[ast.AST, ast.AST] = {}
@@ -356,10 +359,18 @@ def scan_python_file(
                         }
                     )
 
+        elif isinstance(node, ast.Import):
+            if in_strict_src and not _has_rule0_ok(lines, node.lineno):
+                for alias in node.names:
+                    if alias.name == "rule0" or alias.name.startswith("rule0."):
+                        runtime_airgap.append({"file": rel_posix, "line": node.lineno, "stmt": f"import {alias.name}"})
+
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             lvl = int(getattr(node, "level", 0) or 0)
             disp_mod = ("." * lvl + mod) if lvl > 0 else mod
+            if in_strict_src and lvl == 0 and (mod == "rule0" or mod.startswith("rule0.")) and not _has_rule0_ok(lines, node.lineno):
+                runtime_airgap.append({"file": rel_posix, "line": node.lineno, "stmt": f"from {mod} import ..."})
             if disp_mod and not _has_rule0_ok(lines, node.lineno):
                 for alias in node.names:
                     sym = alias.name
@@ -411,8 +422,75 @@ def scan_python_file(
         "auto_defaults": auto_defaults,
         "priv_imports": priv_imports,
         "hardcoded_paths": hardcoded_paths,
+        "runtime_airgap": runtime_airgap,
         "inline_vocabs": inline_vocabs,
     }
+
+
+def _normalize_bundle_member(raw: str) -> str:
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def check_bundle_airgap(
+    target: Path,
+    *,
+    forbidden_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_RUNTIME_PREFIXES,
+) -> List[str]:
+    """Fail-closed check ensuring dev-governance paths never leak into a deploy archive or directory."""
+    path = Path(target).resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"Bundle target does not exist: {path}")
+
+    norm_prefixes = tuple(p.rstrip("/") + "/" for p in forbidden_prefixes)
+    norm_exact = tuple(p.rstrip("/") for p in forbidden_prefixes)
+    members: List[str] = []
+
+    if path.is_dir():
+        for dirpath, dirs, files in os.walk(path, followlinks=False):
+            rel_dir = Path(dirpath).relative_to(path).as_posix()
+            for d in dirs:
+                members.append(f"{rel_dir}/{d}" if rel_dir != "." else d)
+            for f in files:
+                members.append(f"{rel_dir}/{f}" if rel_dir != "." else f)
+    elif tarfile.is_tarfile(path):
+        with tarfile.open(path, "r:*") as tf:
+            members = [m.name for m in tf.getmembers()]
+    elif zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path, "r") as zf:
+            members = zf.namelist()
+    else:
+        raise ValueError(f"Unsupported bundle target (expected directory, tar archive, or zip archive): {path}")
+
+    violations: List[str] = []
+    for raw in sorted(members):
+        norm = _normalize_bundle_member(raw)
+        if not norm:
+            continue
+        if norm in norm_exact or any(norm.startswith(pref) for pref in norm_prefixes):
+            violations.append(f"[BundleAirgap] Forbidden dev-governance path in bundle {path.name}: {norm}")
+    return violations
+
+
+def _check_dockerignore_airgap(root: Path, forbidden_prefixes: Sequence[str]) -> List[str]:
+    if not (root / "Dockerfile").is_file():
+        return []
+    di_path = root / ".dockerignore"
+    if not di_path.is_file():
+        return ["[DockerignoreAirgap] Dockerfile present without .dockerignore excluding .rule0 and .agents"]
+    entries = {
+        ln.strip().rstrip("/")
+        for ln in di_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    }
+    violations: List[str] = []
+    for raw in forbidden_prefixes:
+        bare = raw.rstrip("/")
+        if bare not in entries and f"{bare}/**" not in entries:
+            violations.append(f"[DockerignoreAirgap] .dockerignore is missing dev-governance exclusion {bare!r}")
+    return violations
 
 
 def _guard_cache_key(cfg: ProjectConfig) -> str:
@@ -505,8 +583,16 @@ def audit_repo_rule0_invariants(
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
     r0 = cfg.rule0
+    if sys.version_info[:2] < r0.min_python_version:
+        raise RuntimeError(
+            f"rule0 guard requires Python >= {r0.min_python_version[0]}.{r0.min_python_version[1]} "
+            f"(configured in rule0.min_python_version); running {sys.version_info[0]}.{sys.version_info[1]}."
+        )
     skip_dirs = set(r0.skip_dirs)
     violations: List[str] = []
+
+    if r0.check_dockerignore_airgap:
+        violations.extend(_check_dockerignore_airgap(root, r0.forbidden_runtime_prefixes))
 
     for am in iter_agents_md_files(root, skip_dirs):
         sz = am.stat().st_size
@@ -578,6 +664,11 @@ def audit_repo_rule0_invariants(
             for item in res["hardcoded_paths"]:
                 violations.append(
                     f"[HardcodedPath] {item['file']}:{item['line']} literal `{item['literal']!r}`"
+                )
+        if r0.check_runtime_airgap:
+            for item in res.get("runtime_airgap", ()):
+                violations.append(
+                    f"[RuntimeAirgap] {item['file']}:{item['line']} production code must not import dev-governance package (`{item['stmt']}`)"
                 )
 
     if cache_enabled:
@@ -709,6 +800,11 @@ def audit_diff_rule0_invariants(
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
     r0 = cfg.rule0
+    if sys.version_info[:2] < r0.min_python_version:
+        raise RuntimeError(
+            f"rule0 diff guard requires Python >= {r0.min_python_version[0]}.{r0.min_python_version[1]}; "
+            f"running {sys.version_info[0]}.{sys.version_info[1]}."
+        )
     added_map = _collect_diff_added_python_lines(root, base_ref=base_ref)
 
     untracked_globs = [f"{d.rstrip('/')}/*.py" for d in r0.scan_dirs] + [
@@ -761,6 +857,12 @@ def audit_diff_rule0_invariants(
             for item in res["hardcoded_paths"]:
                 if _is_touched(int(item["line"])):
                     violations.append(f"[Diff HardcodedPath] {rel}:{item['line']} literal `{item['literal']!r}`")
+        if r0.check_runtime_airgap:
+            for item in res.get("runtime_airgap", ()):
+                if _is_touched(int(item["line"])):
+                    violations.append(
+                        f"[Diff RuntimeAirgap] {rel}:{item['line']} production code must not import dev-governance package (`{item['stmt']}`)"
+                    )
         if r0.check_inline_vocab_in_diff:
             for item in res["inline_vocabs"]:
                 if _is_touched(int(item["line"])):
@@ -1511,6 +1613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--stamp-diff", action="store_true", help="Stamp current diff SHA-256 as audited")
     parser.add_argument("--list-swallowers", nargs="+", default=None, metavar="PATH")
     parser.add_argument("--list-data-swallowers", nargs="+", default=None, metavar="PATH")
+    parser.add_argument("--check-bundle", type=str, default=None, metavar="PATH", help="Fail-closed air-gap check on a deploy archive or directory")
     parser.add_argument("--json", action="store_true", help="Emit JSON output for --list-* commands")
     parser.add_argument("--fail-on-swallowers", action="store_true", help="Exit non-zero if --list-* finds items")
     parser.add_argument("--repo-root", type=str, default=None, help="Target repository root")
@@ -1525,6 +1628,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.stamp_diff,
             args.list_swallowers is not None,
             args.list_data_swallowers is not None,
+            args.check_bundle is not None,
         ]
     )
 
@@ -1597,6 +1701,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"ERROR: {err}", file=sys.stderr)
         if (items and args.fail_on_swallowers) or errs:
             exit_code = 1
+
+    if args.check_bundle is not None:
+        b_violations = check_bundle_airgap(
+            Path(args.check_bundle),
+            forbidden_prefixes=cfg.rule0.forbidden_runtime_prefixes,
+        )
+        if b_violations:
+            for v in b_violations:
+                print(f"VIOLATION: {v}")
+            exit_code = 1
+        else:
+            print(f"OK: 0 dev-governance air-gap violations in {args.check_bundle}")
 
     return exit_code
 

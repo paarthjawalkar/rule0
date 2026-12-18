@@ -70,6 +70,52 @@ class TestWorktreeCleanup(unittest.TestCase):
             self.assertFalse(empty_orphan.exists())
             self.assertIn("feat/merged", res["deleted_branches"])
 
+    def test_submodule_worktree_dirty_blocks_and_clean_deinits_and_removes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            sub_origin = base / "sub_origin"
+            sub_origin.mkdir()
+            _git(sub_origin, "init", "-b", "main")
+            _git(sub_origin, "config", "user.email", "t@e.com")
+            _git(sub_origin, "config", "user.name", "T")
+            (sub_origin / "lib.py").write_text("X = 1\n", encoding="utf-8")
+            _git(sub_origin, "add", "-A")
+            _git(sub_origin, "commit", "-m", "sub init")
+
+            primary = base / "repo"
+            primary.mkdir()
+            _git(primary, "init", "-b", "main")
+            _git(primary, "config", "user.email", "t@e.com")
+            _git(primary, "config", "user.name", "T")
+            (primary / "a.txt").write_text("1\n", encoding="utf-8")
+            _git(primary, "add", "-A")
+            _git(primary, "commit", "-m", "init")
+            _git(primary, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_origin), ".rule0")
+            _git(primary, "commit", "-m", "add submodule")
+
+            wt_root = base / "repo_worktrees"
+            wt_root.mkdir()
+            sub_wt = wt_root / "merged-with-sub"
+            _git(primary, "worktree", "add", str(sub_wt), "-b", "feat/sub-merged", "main")
+            _git(sub_wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+
+            # Dirty file inside submodule MUST block cleanup fail-closed
+            (sub_wt / ".rule0" / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+            audit_dirty = collect_audit(primary, orphan_roots=[wt_root], merge_target="main")
+            self.assertEqual(len(audit_dirty["safe_merged_clean"]), 0)
+            self.assertEqual(len(audit_dirty["merged_blocked"]), 1)
+
+            # Remove dirty file -> now clean & merged, so apply_cleanup must deinit & remove cleanly
+            (sub_wt / ".rule0" / "dirty.txt").unlink()
+            audit_clean = collect_audit(primary, orphan_roots=[wt_root], merge_target="main")
+            self.assertEqual(len(audit_clean["safe_merged_clean"]), 1)
+            self.assertEqual(len(audit_clean["merged_blocked"]), 0)
+
+            res = apply_cleanup(primary, audit_clean, run_gc=False)
+            self.assertEqual(res["errors"], [])
+            self.assertFalse(sub_wt.exists())
+            self.assertIn("feat/sub-merged", res["deleted_branches"])
+
 
 if __name__ == "__main__":
     unittest.main()

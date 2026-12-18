@@ -23,6 +23,11 @@ sh .rule0/enforcement/git-hooks/install_hooks.sh
 ```
 Plus reference `.rule0/enforcement/github-actions/rule0-ci.yml` from `.github/workflows/ci.yml`.
 
+### Dev-Governance Air-Gap Checklist (Production Builds & Bundles)
+`.rule0/`, `.agents/`, and `docs/agents/` are strictly **dev/CI-time** governance files:
+- `rule0/guard.py` automatically blocks production `strict_src_dirs` from importing `rule0` (`check_runtime_airgap: true`).
+- Exclude `.rule0/`, `.agents/`, and `docs/agents/` from deploy tarballs, `.dockerignore` (`check_dockerignore_airgap: true`), and published packages, and optionally verify archives in CI via `python3 .rule0/rule0/guard.py --check-bundle <archive_or_dir>`.
+
 ---
 
 ## 2. How Each Harness Consumes the Universal Layer

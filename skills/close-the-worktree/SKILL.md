@@ -24,7 +24,7 @@ git worktree list --porcelain
 ## Step 2 — Fail-Closed Safety Preflight
 
 STOP and report every blocking item if ANY check fails:
-1. `git status --porcelain` is non-empty (staged, unstaged, or untracked files).
+1. `git status --porcelain --ignore-submodules=none` is non-empty (staged, unstaged, untracked files, or dirty submodule state).
 2. `git fetch origin main` fails (merge status unverified).
 3. `HEAD` is neither an ancestor of `origin/main` (`git merge-base --is-ancestor HEAD origin/main`) nor cleanly pushed to upstream (`git rev-list --count @{u}..HEAD == 0`).
 4. `git stash list` contains work belonging to this branch, or local servers/background tasks still hold files or ports inside the worktree.
@@ -38,10 +38,19 @@ If the repository defines a worktree cleanup command (e.g. `dev.sh clean` / `dev
 
 Execute removal with cwd outside the worktree (using `-c core.longpaths=true` for Windows compatibility):
 
-```bash
-git -C "<main_repo_root>" -c core.longpaths=true worktree remove "<worktree_path>"
-git -C "<main_repo_root>" worktree prune
-```
+- **If the worktree contains initialized Git submodules (e.g. `.rule0`):** First verify `git status --porcelain --ignore-submodules=none` is empty and run `git -C "<worktree_path>" submodule deinit --all` (strictly **without** `-f` so dirty submodules fail closed). Because Git refuses plain `worktree remove` whenever a worktree admin directory contains a `modules/` dir, pass `--force` **only after** clean status, merged status, and `submodule deinit --all` have all succeeded:
+  ```bash
+  git -C "<worktree_path>" submodule deinit --all
+  git -C "<main_repo_root>" -c core.longpaths=true worktree remove --force "<worktree_path>"
+  ```
+- **Otherwise (no submodules):**
+  ```bash
+  git -C "<main_repo_root>" -c core.longpaths=true worktree remove "<worktree_path>"
+  ```
+- Then prune:
+  ```bash
+  git -C "<main_repo_root>" worktree prune
+  ```
 
 If `<branch_name>` is non-empty and verified merged into `origin/main` in Step 2:
 ```bash

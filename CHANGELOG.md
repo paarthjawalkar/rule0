@@ -2,6 +2,18 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.3.1 — Dev-Governance Air-Gap, Clean-Submodule Teardown & Min Python Version
+
+- **Dev-Governance Air-Gap Enforcement (`rule0/guard.py`, `rule0/config.py`, `standards/RULE0.md`, `HARNESS_INTEGRATION.md`):**
+  - Added `[RuntimeAirgap]` AST check (`check_runtime_airgap`, default `True`) blocking `strict_src_dirs` from importing `rule0` (unless `# rule0-ok:`).
+  - Added `check_bundle_airgap()` and `--check-bundle PATH` CLI flag supporting directories, `.tar.*`, and `.zip` deployment bundles (rejecting `.rule0/`, `.agents/`, `docs/agents/`).
+  - Added opt-in `check_dockerignore_airgap` check verifying `.dockerignore` excludes `.rule0` and `.agents` when a `Dockerfile` is present.
+- **Configurable `min_python_version` (`rule0/config.py`, `rule0/guard.py`):**
+  - Added `rule0.min_python_version` (`[major, minor]`, default `[3, 12]`) so consumer repos can enforce stricter Python interpreter baselines (e.g. `[3, 14]`) fail-closed without forking `guard.py`.
+- **Clean-Submodule Worktree Teardown (`rule0/worktree.py`, `skills/close-the-worktree/SKILL.md`):**
+  - Updated `collect_audit()` to pass `--ignore-submodules=none` so dirty or untracked submodule changes fail closed as blocked.
+  - Updated `apply_cleanup()` to cleanly `git submodule deinit --all` (without `-f`) and remove merged, clean submodule-containing worktrees without manual intervention.
+
 ## 0.3.0 — Rename to `rule0`, Tightened Package Layout & Evidence-Backed SDD
 
 - **Breaking Clean Rename (Zero Shims):**

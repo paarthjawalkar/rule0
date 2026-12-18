@@ -68,6 +68,12 @@ DEFAULT_VENV_CANDIDATES: Tuple[str, ...] = (
     "backend/.venv",
 )
 
+DEFAULT_FORBIDDEN_RUNTIME_PREFIXES: Tuple[str, ...] = (
+    ".rule0/",
+    ".agents/",
+    "docs/agents/",
+)
+
 
 class ConfigError(ValueError):
     """Raised fail-closed when a repository's Rule 0 configuration is invalid or unreadable."""
@@ -124,6 +130,10 @@ class Rule0Config:
     check_auto_defaults: bool = True
     check_private_imports: bool = True
     check_hardcoded_paths_in_src: bool = True
+    check_runtime_airgap: bool = True
+    check_dockerignore_airgap: bool = False
+    forbidden_runtime_prefixes: Tuple[str, ...] = DEFAULT_FORBIDDEN_RUNTIME_PREFIXES
+    min_python_version: Tuple[int, int] = (3, 12)
     check_inline_vocab_in_diff: bool = False
     inline_vocab_min_items: int = 12
     enforce_pr_integration_guard: bool = True
@@ -225,6 +235,10 @@ _KNOWN_RULE0_KEYS = frozenset(
         "check_auto_defaults",
         "check_private_imports",
         "check_hardcoded_paths_in_src",
+        "check_runtime_airgap",
+        "check_dockerignore_airgap",
+        "forbidden_runtime_prefixes",
+        "min_python_version",
         "check_inline_vocab_in_diff",
         "inline_vocab_min_items",
         "enforce_pr_integration_guard",
@@ -303,6 +317,19 @@ def find_config_path(repo_root: Path) -> Optional[Path]:
     return None
 
 
+def _parse_min_python_version(raw: Any) -> Tuple[int, int]:
+    if (
+        not isinstance(raw, list)
+        or len(raw) != 2
+        or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in raw)
+        or int(raw[0]) < 3
+    ):
+        raise ConfigError(
+            "Config field 'rule0.min_python_version' must be a 2-element integer list [major, minor] with major >= 3"
+        )
+    return (int(raw[0]), int(raw[1]))
+
+
 def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
     _reject_unknown_keys(raw, _KNOWN_RULE0_KEYS, "rule0")
     defaults = Rule0Config()
@@ -350,6 +377,20 @@ def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
         )
         if "check_hardcoded_paths_in_src" in raw
         else defaults.check_hardcoded_paths_in_src,
+        check_runtime_airgap=_require_bool(raw["check_runtime_airgap"], "rule0.check_runtime_airgap")
+        if "check_runtime_airgap" in raw
+        else defaults.check_runtime_airgap,
+        check_dockerignore_airgap=_require_bool(raw["check_dockerignore_airgap"], "rule0.check_dockerignore_airgap")
+        if "check_dockerignore_airgap" in raw
+        else defaults.check_dockerignore_airgap,
+        forbidden_runtime_prefixes=_require_str_tuple(
+            raw["forbidden_runtime_prefixes"], "rule0.forbidden_runtime_prefixes"
+        )
+        if "forbidden_runtime_prefixes" in raw
+        else defaults.forbidden_runtime_prefixes,
+        min_python_version=_parse_min_python_version(raw["min_python_version"])
+        if "min_python_version" in raw
+        else defaults.min_python_version,
         check_inline_vocab_in_diff=_require_bool(
             raw["check_inline_vocab_in_diff"], "rule0.check_inline_vocab_in_diff"
         )

@@ -62,6 +62,41 @@ class TestConfig(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(root, require_config=True)
 
+    def test_v031_airgap_and_min_python_version_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.parent.mkdir(parents=True)
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "min_python_version": [3, 14],
+                            "check_runtime_airgap": True,
+                            "check_dockerignore_airgap": True,
+                            "forbidden_runtime_prefixes": [".rule0/", ".agents/", "internal/"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(root, require_config=True)
+            self.assertEqual(cfg.rule0.min_python_version, (3, 14))
+            self.assertTrue(cfg.rule0.check_runtime_airgap)
+            self.assertTrue(cfg.rule0.check_dockerignore_airgap)
+            self.assertIn("internal/", cfg.rule0.forbidden_runtime_prefixes)
+
+            # Fail-closed on invalid min_python_version values
+            for bad_val in ([3], [3, "14"], [2, 7], [True, 12], "3.14"):
+                cfg_path.write_text(
+                    json.dumps({"schema_version": "1.0", "rule0": {"min_python_version": bad_val}}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError):
+                    load_config(root, require_config=True)
+
 
 if __name__ == "__main__":
     unittest.main()

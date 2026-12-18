@@ -14,6 +14,7 @@
     "check_auto_defaults": true,
     "check_private_imports": true,
     "check_hardcoded_paths_in_src": true,
+    "check_runtime_airgap": false,
     "check_inline_vocab_in_diff": false,
     "enforce_pr_integration_guard": true,
     "enforce_dependabot_gate": true,
