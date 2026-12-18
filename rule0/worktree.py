@@ -460,18 +460,14 @@ def apply_cleanup(
                         f"Fail-closed: refusing to remove worktree with dirty/unverified submodule state: {wt_path}"
                     )
                     continue
-                deinit_proc = _run(["git", "-C", str(wt_path), "submodule", "deinit", "--all"], timeout=45.0)
-                if deinit_proc.returncode != 0:
-                    errors.append(
-                        f"Fail-closed: git submodule deinit --all failed for {wt_path}: {deinit_proc.stderr.strip()}"
-                    )
-                    continue
 
             rm_cmd = ["git", "-c", "core.longpaths=true", "-C", str(primary_repo), "worktree", "remove"]
             if has_submodules:
-                # Git refuses plain `worktree remove` whenever the worktree admin dir holds a `modules/` dir,
-                # even after clean deinit; only allow `--force` once clean status + deinit succeeded above.
-                rm_cmd.append("--force")
+                # Git requires `--force --force` to remove a linked worktree containing initialized
+                # submodules WITHOUT calling `submodule deinit --all` (which clears `submodule.<name>.url`
+                # in the shared primary `.git/config` when extensions.worktreeConfig is off).
+                # Only allowed here after clean `--ignore-submodules=none` + merged checks succeeded.
+                rm_cmd.extend(["--force", "--force"])
             rm_cmd.append(str(wt_path))
             rm_proc = _run(rm_cmd)
             if rm_proc.returncode != 0:

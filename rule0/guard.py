@@ -573,6 +573,193 @@ def _is_under_any_dir(fp: Path, repo_root: Path, dir_relpaths: Sequence[str]) ->
     return False
 
 
+def _is_under_locked_clean_path(rel_posix: str, locked_prefixes: Sequence[str]) -> bool:
+    norm = rel_posix.replace("\\", "/").lstrip("./")
+    for raw in locked_prefixes:
+        pref = raw.replace("\\", "/").strip().lstrip("./").rstrip("/")
+        if not pref:
+            continue
+        if norm == pref or norm.startswith(pref + "/"):
+            return True
+    return False
+
+
+def _collect_ast_category_findings(
+    root: Path,
+    cfg: ProjectConfig,
+    *,
+    use_cache: bool,
+) -> Tuple[List[str], Dict[str, List[Tuple[str, str]]], List[str]]:
+    r0 = cfg.rule0
+    skip_dirs = set(r0.skip_dirs)
+    syntax_violations: List[str] = []
+    by_category: Dict[str, List[Tuple[str, str]]] = {
+        "broad_except": [],
+        "silent_swallower": [],
+        "auto_default": [],
+        "private_import": [],
+        "hardcoded_path": [],
+        "runtime_airgap": [],
+    }
+
+    cache_enabled = bool(use_cache and r0.use_ast_cache)
+    cache_path = _resolve_ast_cache_path(root) if cache_enabled else None
+    cache_key = _guard_cache_key(cfg) if cache_enabled else ""
+    cached_files = _load_ast_cache(cache_path, cache_key) if cache_enabled else {}
+    next_cache: Dict[str, Any] = {}
+
+    seen_files: Set[Path] = set()
+    py_files: List[Path] = []
+    for raw_dir in r0.scan_dirs:
+        base = (root / raw_dir).resolve()
+        if base.is_file() and base.suffix == ".py":
+            if base not in seen_files:
+                seen_files.add(base)
+                py_files.append(base)
+        elif base.is_dir():
+            for fp in _walk_py_files(base, skip_dirs):
+                if fp not in seen_files:
+                    seen_files.add(fp)
+                    py_files.append(fp)
+
+    scanned_rels: List[str] = []
+    for fp in sorted(py_files):
+        rel = fp.relative_to(root).as_posix()
+        scanned_rels.append(rel)
+        in_strict_src = _is_under_any_dir(fp, root, r0.strict_src_dirs)
+        sig = _file_sig(fp)
+        cached = cached_files.get(rel)
+        if cache_enabled and isinstance(cached, dict) and cached.get("sig") == sig and cached.get("strict") == in_strict_src:
+            res = cached["res"]
+        else:
+            try:
+                res = scan_python_file(fp, rel, in_strict_src=in_strict_src, cfg=cfg)
+            except SyntaxError as exc:
+                syntax_violations.append(f"[SyntaxError] {rel}:{exc.lineno}: {exc.msg}")
+                continue
+        next_cache[rel] = {"sig": sig, "strict": in_strict_src, "res": res}
+
+        if r0.check_broad_except:
+            for item in res["broad"]:
+                by_category["broad_except"].append(
+                    (
+                        rel,
+                        f"[BroadExcept] {item['file']}:{item['line']} unannotated `{item['handler']}` -> `{item['body_preview']}`",
+                    )
+                )
+        if r0.check_data_swallowers:
+            for item in res["data_swallow"]:
+                by_category["silent_swallower"].append(
+                    (
+                        rel,
+                        f"[SilentSwallower] {item['file']}:{item['line']} `{item['handler']}` -> `{item['body_preview']}`",
+                    )
+                )
+        if r0.check_auto_defaults:
+            for item in res["auto_defaults"]:
+                by_category["auto_default"].append(
+                    (
+                        rel,
+                        f"[AutoDefault] {item['file']}:{item['line']} `{item['func']}({item['param']}='auto')`",
+                    )
+                )
+        if r0.check_private_imports:
+            for item in res["priv_imports"]:
+                by_category["private_import"].append(
+                    (
+                        rel,
+                        f"[PrivateImport] {item['file']}:{item['line']} `from {item['module']} import {item['symbol']}`",
+                    )
+                )
+        if r0.check_hardcoded_paths_in_src:
+            for item in res["hardcoded_paths"]:
+                by_category["hardcoded_path"].append(
+                    (
+                        rel,
+                        f"[HardcodedPath] {item['file']}:{item['line']} literal `{item['literal']!r}`",
+                    )
+                )
+        if r0.check_runtime_airgap:
+            for item in res.get("runtime_airgap", ()):
+                by_category["runtime_airgap"].append(
+                    (
+                        rel,
+                        f"[RuntimeAirgap] {item['file']}:{item['line']} production code must not import dev-governance package (`{item['stmt']}`)",
+                    )
+                )
+
+    if cache_enabled:
+        _save_ast_cache(cache_path, cache_key, next_cache)
+
+    return syntax_violations, by_category, scanned_rels
+
+
+def build_brownfield_baseline_report(
+    repo_root: Path,
+    *,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Read-only brownfield onboarding baseline: counts, clean modules, and suggested one-way ratchet config."""
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    r0 = cfg.rule0
+    if sys.version_info[:2] < r0.min_python_version:
+        raise RuntimeError(
+            f"rule0 guard requires Python >= {r0.min_python_version[0]}.{r0.min_python_version[1]} "
+            f"(configured in rule0.min_python_version); running {sys.version_info[0]}.{sys.version_info[1]}."
+        )
+
+    syntax_violations, by_category, scanned_rels = _collect_ast_category_findings(root, cfg, use_cache=False)
+    counts_by_category = {cat: len(items) for cat, items in by_category.items()}
+
+    dirty_files: Dict[str, Dict[str, int]] = {}
+    for cat, items in by_category.items():
+        for rel, _msg in items:
+            dirty_files.setdefault(rel, {})
+            dirty_files[rel][cat] = dirty_files[rel].get(cat, 0) + 1
+
+    clean_files = [rel for rel in scanned_rels if rel not in dirty_files]
+
+    # Identify clean parent directories (at depth <= 2) whose scanned files all have 0 violations
+    dir_files: Dict[str, List[str]] = {}
+    for rel in scanned_rels:
+        parts = rel.split("/")
+        if len(parts) >= 3:
+            key = "/".join(parts[:2])
+        elif len(parts) == 2:
+            key = parts[0]
+        else:
+            key = rel
+        dir_files.setdefault(key, []).append(rel)
+    suggested_locked_clean = sorted(
+        key for key, flist in dir_files.items() if all(f not in dirty_files for f in flist)
+    )
+
+    suggested_caps = {cat: cnt for cat, cnt in counts_by_category.items() if cnt > 0}
+    tighten_opportunities = {
+        cat: {"configured_cap": cap, "actual_count": counts_by_category.get(cat, 0)}
+        for cat, cap in r0.ratchet_caps.items()
+        if counts_by_category.get(cat, 0) < cap
+    }
+
+    probes_path = (root / r0.domain_probes_doc).resolve()
+    return {
+        "repo_root": str(root),
+        "total_files_scanned": len(scanned_rels),
+        "clean_file_count": len(clean_files),
+        "dirty_file_count": len(dirty_files),
+        "syntax_errors": syntax_violations,
+        "counts_by_category": counts_by_category,
+        "violations_by_file": dict(sorted(dirty_files.items())),
+        "suggested_locked_clean_paths": suggested_locked_clean,
+        "suggested_ratchet_caps": suggested_caps,
+        "configured_ratchet_caps": dict(r0.ratchet_caps),
+        "tighten_opportunities": tighten_opportunities,
+        "domain_probes_doc": r0.domain_probes_doc,
+        "domain_probes_exists": probes_path.is_file(),
+    }
+
+
 def audit_repo_rule0_invariants(
     repo_root: Path,
     *,
@@ -605,74 +792,27 @@ def audit_repo_rule0_invariants(
         if not (root / req_rel).is_file():
             violations.append(f"[GovernanceMissing] Required governance file missing: {req_rel}")
 
-    cache_enabled = bool(use_cache and r0.use_ast_cache)
-    cache_path = _resolve_ast_cache_path(root) if cache_enabled else None
-    cache_key = _guard_cache_key(cfg) if cache_enabled else ""
-    cached_files = _load_ast_cache(cache_path, cache_key) if cache_enabled else {}
-    next_cache: Dict[str, Any] = {}
+    syntax_violations, by_category, _scanned_rels = _collect_ast_category_findings(root, cfg, use_cache=use_cache)
+    violations.extend(syntax_violations)
 
-    seen_files: Set[Path] = set()
-    py_files: List[Path] = []
-    for raw_dir in r0.scan_dirs:
-        base = (root / raw_dir).resolve()
-        if base.is_file() and base.suffix == ".py":
-            if base not in seen_files:
-                seen_files.add(base)
-                py_files.append(base)
-        elif base.is_dir():
-            for fp in _walk_py_files(base, skip_dirs):
-                if fp not in seen_files:
-                    seen_files.add(fp)
-                    py_files.append(fp)
-
-    for fp in sorted(py_files):
-        rel = fp.relative_to(root).as_posix()
-        in_strict_src = _is_under_any_dir(fp, root, r0.strict_src_dirs)
-        sig = _file_sig(fp)
-        cached = cached_files.get(rel)
-        if cache_enabled and isinstance(cached, dict) and cached.get("sig") == sig and cached.get("strict") == in_strict_src:
-            res = cached["res"]
-        else:
-            try:
-                res = scan_python_file(fp, rel, in_strict_src=in_strict_src, cfg=cfg)
-            except SyntaxError as exc:
-                violations.append(f"[SyntaxError] {rel}:{exc.lineno}: {exc.msg}")
-                continue
-        next_cache[rel] = {"sig": sig, "strict": in_strict_src, "res": res}
-
-        if r0.check_broad_except:
-            for item in res["broad"]:
-                violations.append(
-                    f"[BroadExcept] {item['file']}:{item['line']} unannotated `{item['handler']}` -> `{item['body_preview']}`"
-                )
-        if r0.check_data_swallowers:
-            for item in res["data_swallow"]:
-                violations.append(
-                    f"[SilentSwallower] {item['file']}:{item['line']} `{item['handler']}` -> `{item['body_preview']}`"
-                )
-        if r0.check_auto_defaults:
-            for item in res["auto_defaults"]:
-                violations.append(
-                    f"[AutoDefault] {item['file']}:{item['line']} `{item['func']}({item['param']}='auto')`"
-                )
-        if r0.check_private_imports:
-            for item in res["priv_imports"]:
-                violations.append(
-                    f"[PrivateImport] {item['file']}:{item['line']} `from {item['module']} import {item['symbol']}`"
-                )
-        if r0.check_hardcoded_paths_in_src:
-            for item in res["hardcoded_paths"]:
-                violations.append(
-                    f"[HardcodedPath] {item['file']}:{item['line']} literal `{item['literal']!r}`"
-                )
-        if r0.check_runtime_airgap:
-            for item in res.get("runtime_airgap", ()):
-                violations.append(
-                    f"[RuntimeAirgap] {item['file']}:{item['line']} production code must not import dev-governance package (`{item['stmt']}`)"
-                )
-
-    if cache_enabled:
-        _save_ast_cache(cache_path, cache_key, next_cache)
+    for cat, items in by_category.items():
+        if cat not in r0.ratchet_caps:
+            violations.extend(msg for _rel, msg in items)
+            continue
+        cap = int(r0.ratchet_caps[cat])
+        locked_hits: List[str] = []
+        ratcheted_items: List[str] = []
+        for rel, msg in items:
+            if _is_under_locked_clean_path(rel, r0.locked_clean_paths):
+                locked_hits.append(f"[LockedCleanPath] {msg}")
+            else:
+                ratcheted_items.append(msg)
+        violations.extend(locked_hits)
+        if len(ratcheted_items) > cap:
+            violations.append(
+                f"[RatchetCapExceeded] category '{cat}' has {len(ratcheted_items)} violations (ratchet cap={cap}; tighten debt, never increase)"
+            )
+            violations.extend(ratcheted_items)
 
     if r0.extra_checks_module:
         try:
@@ -1614,7 +1754,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--list-swallowers", nargs="+", default=None, metavar="PATH")
     parser.add_argument("--list-data-swallowers", nargs="+", default=None, metavar="PATH")
     parser.add_argument("--check-bundle", type=str, default=None, metavar="PATH", help="Fail-closed air-gap check on a deploy archive or directory")
-    parser.add_argument("--json", action="store_true", help="Emit JSON output for --list-* commands")
+    parser.add_argument("--baseline-report", action="store_true", help="Emit read-only brownfield onboarding baseline & suggested one-way ratchet config")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output for --list-* / --baseline-report commands")
     parser.add_argument("--fail-on-swallowers", action="store_true", help="Exit non-zero if --list-* finds items")
     parser.add_argument("--repo-root", type=str, default=None, help="Target repository root")
     parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json")
@@ -1629,6 +1770,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.list_swallowers is not None,
             args.list_data_swallowers is not None,
             args.check_bundle is not None,
+            args.baseline_report,
         ]
     )
 
@@ -1713,6 +1855,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exit_code = 1
         else:
             print(f"OK: 0 dev-governance air-gap violations in {args.check_bundle}")
+
+    if args.baseline_report:
+        report = build_brownfield_baseline_report(root, config=cfg)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(
+                f"Brownfield Rule 0 Baseline ({report['repo_root']}): "
+                f"{report['total_files_scanned']} files scanned "
+                f"({report['clean_file_count']} clean, {report['dirty_file_count']} with debt)"
+            )
+            print("Counts by category:", json.dumps(report["counts_by_category"]))
+            print(
+                f"Domain probes doc ({report['domain_probes_doc']}): "
+                f"{'PRESENT' if report['domain_probes_exists'] else 'MISSING (run adopt-rule0 cold start)'}"
+            )
+            if report["suggested_ratchet_caps"]:
+                print("Suggested one-way ratchet_caps:", json.dumps(report["suggested_ratchet_caps"]))
+            if report["suggested_locked_clean_paths"]:
+                print("Suggested locked_clean_paths:", json.dumps(report["suggested_locked_clean_paths"]))
+            if report["tighten_opportunities"]:
+                print("Ratchet tighten opportunities:", json.dumps(report["tighten_opportunities"]))
 
     return exit_code
 

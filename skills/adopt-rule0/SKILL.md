@@ -1,0 +1,67 @@
+---
+name: adopt-rule0
+description: Guided cold-start onboarding when attaching `rule0` to a new or existing (brownfield) repository: discovers architecture, generates `.agents/rule0.json` and a project-tailored `docs/agents/DOMAIN_PROBES.md`, runs a read-only Rule 0 baseline, configures one-way brownfield ratchets, and plans P0-P2 burn-down issues.
+---
+
+# Cold-Start Repository Onboarding (`adopt-rule0`)
+
+Run this 4-step workflow when attaching `rule0` to a new repository or an existing ("brownfield") codebase that may already contain legacy Rule 0 violations and does not yet have a domain-specific `Looking-for-Trouble` probe checklist.
+
+**Core Principle:** Never weaken Rule 0 for new code and never paper over legacy debt with `# rule0-ok: legacy`. Lock every clean module at `0` immediately, block `100%` of new violations on Day 1 via `--check-diff`, and burn down existing debt systematically using one-way ratchets.
+
+---
+
+## Step 1 — Read-Only Architecture & Stack Discovery
+
+Inspect the repository layout, build/test configuration, CI workflows, deployment targets, and recent Git history / issues (strictly read-only):
+
+1. Identify:
+   - Production source roots (`strict_src_dirs`) vs. dev/script roots (`scan_dirs`)
+   - Virtual environments (`venv_candidates`) and minimum Python version (`min_python_version`)
+   - Natural subsystem boundaries (`queue.area_labels`) and cross-cutting `queue.seam_files`
+   - Deployment artifacts (Dockerfiles, release bundles, packaged wheels/archives) that require the **Dev-Governance Air-Gap** (excluding `.rule0/`, `.agents/`, `docs/agents/`)
+2. Draft `.agents/rule0.json` using the repo's real layout (starting from `.rule0/examples/single-package/rule0.json` or `.rule0/examples/monorepo/rule0.json`) and validate it fail-closed:
+   ```bash
+   python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '.rule0'); from rule0.config import load_config; print(load_config(Path('.'), require_config=True).repo_name)"
+   ```
+
+---
+
+## Step 2 — Cold-Start Domain Probes (`docs/agents/DOMAIN_PROBES.md`)
+
+Because what *"looking for trouble"* means depends entirely on the project's stack and failure modes, calibrate a starter `docs/agents/DOMAIN_PROBES.md` before running the first `looking-for-trouble` audit:
+
+1. Survey the codebase's high-impact failure surfaces and historical bug commits/issues across relevant lenses:
+   - **Web / API / Data services:** Auth/RBAC boundaries, N+1 or memory exhaustion, schema/migration drift, PII/secret leakage, serving vs. offline-tooling air-gap.
+   - **ML / Data / Geospatial pipelines:** Train/val/holdout leakage, coordinate/CRS/unit parity, `NaN`/`Inf`/nodata silent propagation, checkpoint/artifact provenance, batch OOM / edge seams.
+   - **Hardware / Robotics / Simulation:** Safety supervisors/watchdogs, sim-to-real math parity, stale-telemetry fail-closed behavior, destructive cleanup guards.
+   - **CLI / Libraries / Infra:** Destructive path/symlink safety, lockfile/dependency drift, non-deterministic builds, CI/release path scoping.
+2. Draft concise, read-only probes (4 lines per probe: **Failure class**, **Origin / Rationale**, **Read-only check & sibling surfaces**, **Fail criterion**) in `docs/agents/DOMAIN_PROBES.md` and propose any statically checkable invariants for `scripts/rule0_repo_checks.py`.
+3. Present the proposed probes to the user for quick confirmation/trimming so every probe reflects real risk in *this* project.
+
+---
+
+## Step 3 — Brownfield Rule 0 Baseline & One-Way Ratchet
+
+Run a strictly read-only baseline scan across the repository:
+
+```bash
+python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json
+python3 .rule0/rule0/guard.py --repo-root . --list-data-swallowers <scan_dirs>
+```
+
+- **If `dirty_file_count == 0` (greenfield or already clean):**
+  - Keep `ratchet_caps` empty (`{}`) so `--check` enforces `0` violations across every scanned file immediately.
+- **If legacy violations exist (brownfield):**
+  1. **Day-1 Zero-New-Debt Gate:** Always enforce `rule0/guard.py --check-diff` on every commit/PR so zero new violations can enter the codebase from Day 1.
+  2. **Lock All Clean Modules Immediately:** Copy `suggested_locked_clean_paths` into `rule0.locked_clean_paths` in `.agents/rule0.json` so clean directories can never regress.
+  3. **Set Decreasing-Only `ratchet_caps`:** Copy `suggested_ratchet_caps` into `rule0.ratchet_caps` ONLY for categories with legacy debt. Never add `# rule0-ok: legacy` to bypass the baseline.
+  4. **Draft `P0` → `P2` Burn-Down Issues (Approval Gate):** Group existing debt by subsystem (`area:*`) and severity — **`P0`** silent data-corruptors & safety/air-gap bugs first, **`P1`** broad swallowers & `="auto"` downgrades second, **`P2`** private imports & hardcoded paths last — and present numbered burn-down issues for user approval. As each category or directory reaches `0`, tighten `ratchet_caps` downward (and delete the key once `0`) and add the clean path to `locked_clean_paths`.
+
+---
+
+## Step 4 — Wire Enforcement & Dev-Governance Air-Gap
+
+1. Install portable Git hooks (`sh .rule0/enforcement/git-hooks/install_hooks.sh`) and wire `.rule0/enforcement/github-actions/rule0-ci.yml` (ensuring `submodules: recursive` on `actions/checkout`).
+2. Add `.rule0/`, `.agents/`, and `docs/agents/` to `.dockerignore` (set `check_dockerignore_airgap: true` when a `Dockerfile` exists) and any deploy archive exclusion list (verify via `--check-bundle <archive_or_dir>`).
+3. Add a compact root `AGENTS.md` (`< 24,000` bytes) linking `.rule0/standards/*`, `.agents/rule0.json`, and `docs/agents/DOMAIN_PROBES.md`, then run `rule0/guard.py --repo-root . --check --no-cache` to verify exit code `0`.

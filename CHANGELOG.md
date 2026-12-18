@@ -2,6 +2,19 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.4.0 — Cold-Start Onboarding, Brownfield One-Way Ratchet & Defect-to-Defense Feedback Loop
+
+- **Cold-Start Onboarding (`skills/adopt-rule0/SKILL.md`, `HARNESS_INTEGRATION.md`, `standards/RULE0.md`):**
+  - Added guided 4-step `adopt-rule0` skill for attaching `rule0` to greenfield or brownfield repositories: architecture discovery, `.agents/rule0.json` drafting, project-specific `docs/agents/DOMAIN_PROBES.md` calibration, and Day-1 brownfield triage.
+- **Brownfield One-Way Ratchet (`rule0/config.py`, `rule0/guard.py`):**
+  - Added optional `rule0.ratchet_caps` (decreasing-only legacy caps per violation category), `rule0.locked_clean_paths` (always strictly `0` violations even while brownfield caps exist elsewhere), `rule0.domain_probes_doc`, and the read-only `--baseline-report` CLI flag.
+  - Diff-level enforcement (`--check-diff`) remains strictly `0` violations on Day 1 for all new/edited lines.
+- **Cold-Start Calibration & Defect-to-Defense Feedback Loop (`standards/LOOKING_FOR_TROUBLE.md`, `skills/{looking-for-trouble,rule0-diff-audit,session-shutdown-check}/SKILL.md`):**
+  - Added Step 0 cold-start calibration in `looking-for-trouble` when a repository lacks `docs/agents/DOMAIN_PROBES.md`.
+  - Codified the 4-Rung Defect-to-Defense Ladder (regression test → deterministic guard → domain probe → upstream `rule0`), anti-bloat graduate-and-prune rules, 4-line probe schema, and automatic feedback triggers across `rule0-diff-audit`, `session-shutdown-check`, and `looking-for-trouble` Step 1.
+- **Shared `.git/config` Safe Submodule Worktree Removal (`rule0/worktree.py`, `skills/close-the-worktree/SKILL.md`):**
+  - Replaced `git submodule deinit --all` with clean `--ignore-submodules=none` verification + `git worktree remove --force --force` so removing a clean merged submodule worktree never clears `submodule.<name>.url` in the primary repository's shared `.git/config`.
+
 ## 0.3.2 — Vendor-Neutral Adapter & UTF-8 BOM Support
 
 - **Vendor-Neutral Antigravity Adapter (`adapters/antigravity/`, `README.md`, `HARNESS_INTEGRATION.md`):**

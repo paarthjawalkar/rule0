@@ -13,6 +13,7 @@ import zipfile
 from rule0.guard import (
     audit_diff_rule0_invariants,
     audit_repo_rule0_invariants,
+    build_brownfield_baseline_report,
     check_bundle_airgap,
     check_pr_integration_command_guard,
     classify_release_cmd,
@@ -373,6 +374,96 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             )
             (root / "src" / "bom_mod.py").write_bytes(b"\xef\xbb\xbf\"\"\"BOM docstring.\"\"\"\nVALUE = 1\n")
             self.assertEqual(audit_repo_rule0_invariants(root, use_cache=False), [])
+
+    def test_brownfield_one_way_ratchet_locked_clean_and_baseline_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / "src" / "clean_pkg").mkdir(parents=True)
+            (root / "src" / "legacy").mkdir(parents=True)
+            (root / "src" / "clean_pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "src" / "legacy" / "old.py").write_text(
+                "def f():\n    try:\n        return 1\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"scan_dirs": ["src"], "strict_src_dirs": ["src"]}}),
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "brownfield init")
+
+            # 1. Read-only baseline report discovers legacy count, clean dir, and missing domain probes
+            report = build_brownfield_baseline_report(root)
+            self.assertEqual(report["counts_by_category"]["broad_except"], 1)
+            self.assertIn("src/clean_pkg", report["suggested_locked_clean_paths"])
+            self.assertEqual(report["suggested_ratchet_caps"], {"broad_except": 1})
+            self.assertFalse(report["domain_probes_exists"])
+
+            # 2. Configure one-way ratchet cap=1 + lock src/clean_pkg -> passes existing debt
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src"],
+                            "strict_src_dirs": ["src"],
+                            "locked_clean_paths": ["src/clean_pkg"],
+                            "ratchet_caps": {"broad_except": 1},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(audit_repo_rule0_invariants(root, use_cache=False), [])
+
+            # 3. Adding a violation inside locked_clean_paths fails IMMEDIATELY even when cap=5
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src"],
+                            "strict_src_dirs": ["src"],
+                            "locked_clean_paths": ["src/clean_pkg"],
+                            "ratchet_caps": {"broad_except": 5},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "src" / "clean_pkg" / "ok.py").write_text(
+                "def bad():\n    try:\n        return 1\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+            locked_v = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[LockedCleanPath]" in v for v in locked_v))
+            # Diff guard ALWAYS blocks new violations regardless of ratchet_caps
+            diff_v = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertTrue(any("[Diff BroadExcept]" in v for v in diff_v))
+
+            # 4. Exceeding cap in unlocked legacy dir triggers [RatchetCapExceeded]
+            (root / "src" / "clean_pkg" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src"],
+                            "strict_src_dirs": ["src"],
+                            "locked_clean_paths": ["src/clean_pkg"],
+                            "ratchet_caps": {"broad_except": 1},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "src" / "legacy" / "old2.py").write_text(
+                "def g():\n    try:\n        return 1\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+            cap_v = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[RatchetCapExceeded]" in v for v in cap_v))
 
 
 if __name__ == "__main__":

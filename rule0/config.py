@@ -74,6 +74,15 @@ DEFAULT_FORBIDDEN_RUNTIME_PREFIXES: Tuple[str, ...] = (
     "docs/agents/",
 )
 
+VALID_RATCHET_CATEGORIES: Tuple[str, ...] = (
+    "broad_except",
+    "silent_swallower",
+    "auto_default",
+    "private_import",
+    "hardcoded_path",
+    "runtime_airgap",
+)
+
 
 class ConfigError(ValueError):
     """Raised fail-closed when a repository's Rule 0 configuration is invalid or unreadable."""
@@ -141,6 +150,9 @@ class Rule0Config:
     use_ast_cache: bool = True
     extra_checks_module: Optional[str] = None
     required_governance_files: Tuple[str, ...] = ()
+    domain_probes_doc: str = "docs/agents/DOMAIN_PROBES.md"
+    locked_clean_paths: Tuple[str, ...] = ()
+    ratchet_caps: Dict[str, int] = field(default_factory=dict)
     mutating_release_patterns: Tuple[str, ...] = ()
     full_sweep_patterns: Tuple[str, ...] = ()
 
@@ -246,6 +258,9 @@ _KNOWN_RULE0_KEYS = frozenset(
         "use_ast_cache",
         "extra_checks_module",
         "required_governance_files",
+        "domain_probes_doc",
+        "locked_clean_paths",
+        "ratchet_caps",
         "mutating_release_patterns",
         "full_sweep_patterns",
     }
@@ -328,6 +343,23 @@ def _parse_min_python_version(raw: Any) -> Tuple[int, int]:
             "Config field 'rule0.min_python_version' must be a 2-element integer list [major, minor] with major >= 3"
         )
     return (int(raw[0]), int(raw[1]))
+
+
+def _parse_ratchet_caps(raw: Any) -> Dict[str, int]:
+    mapping = _require_mapping(raw, "rule0.ratchet_caps")
+    allowed = frozenset(VALID_RATCHET_CATEGORIES)
+    out: Dict[str, int] = {}
+    for k, v in mapping.items():
+        if not isinstance(k, str) or k not in allowed:
+            raise ConfigError(
+                f"Unknown ratchet category {k!r} in 'rule0.ratchet_caps' (allowed: {sorted(allowed)})"
+            )
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ConfigError(
+                f"Config field 'rule0.ratchet_caps.{k}' must be a non-negative integer, got {v!r}"
+            )
+        out[k] = int(v)
+    return out
 
 
 def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
@@ -416,6 +448,15 @@ def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
         )
         if "required_governance_files" in raw
         else defaults.required_governance_files,
+        domain_probes_doc=_require_str(raw["domain_probes_doc"], "rule0.domain_probes_doc")
+        if "domain_probes_doc" in raw
+        else defaults.domain_probes_doc,
+        locked_clean_paths=_require_str_tuple(raw["locked_clean_paths"], "rule0.locked_clean_paths")
+        if "locked_clean_paths" in raw
+        else defaults.locked_clean_paths,
+        ratchet_caps=_parse_ratchet_caps(raw["ratchet_caps"])
+        if "ratchet_caps" in raw
+        else dict(defaults.ratchet_caps),
         mutating_release_patterns=_require_str_tuple(
             raw["mutating_release_patterns"], "rule0.mutating_release_patterns"
         )

@@ -97,6 +97,44 @@ class TestConfig(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(root, require_config=True)
 
+    def test_v040_ratchet_caps_locked_clean_paths_and_domain_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.parent.mkdir(parents=True)
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "domain_probes_doc": "docs/PROBES.md",
+                            "locked_clean_paths": ["src/core", "src/auth.py"],
+                            "ratchet_caps": {"broad_except": 5, "private_import": 0},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(root, require_config=True)
+            self.assertEqual(cfg.rule0.domain_probes_doc, "docs/PROBES.md")
+            self.assertEqual(cfg.rule0.locked_clean_paths, ("src/core", "src/auth.py"))
+            self.assertEqual(cfg.rule0.ratchet_caps, {"broad_except": 5, "private_import": 0})
+
+            for bad_caps in (
+                {"unknown_cat": 1},
+                {"broad_except": -1},
+                {"broad_except": True},
+                {"broad_except": "2"},
+                ["broad_except"],
+            ):
+                cfg_path.write_text(
+                    json.dumps({"schema_version": "1.0", "rule0": {"ratchet_caps": bad_caps}}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError):
+                    load_config(root, require_config=True)
+
 
 if __name__ == "__main__":
     unittest.main()

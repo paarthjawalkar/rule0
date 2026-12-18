@@ -48,3 +48,14 @@ Classify every finding during pre-completion diff review without asking `"should
 - **L2 (Mechanical Pre-Commit / CI / Lifecycle Hooks):** Portable Git `pre-commit`/`pre-push` hooks + GitHub Actions CI + optional harness lifecycle hooks (e.g., Antigravity `PreToolUse` / `Stop`).
 - **L3 (Cold-Context Diff Audit):** Zero-backstory diff review using [`skills/rule0-diff-audit/SKILL.md`](../skills/rule0-diff-audit/SKILL.md).
 - **L4 (Instruction Token Budget):** Every `AGENTS.md` file stays strictly `< 24,000` bytes so harnesses never truncate operational rules.
+
+---
+
+## 6. Brownfield Onboarding & One-Way Ratchets (Existing Repositories)
+
+When attaching `rule0` to an existing codebase that already contains legacy Rule 0 violations, **never** plaster `# rule0-ok: legacy` across old code and **never** weaken `--check-diff` for new code. Instead, follow [`skills/adopt-rule0/SKILL.md`](../skills/adopt-rule0/SKILL.md):
+
+1. **Run a Read-Only Baseline:** `python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json`
+2. **Block 100% of New Debt on Day 1:** Enforce `rule0/guard.py --check-diff` on every commit and PR from Day 1.
+3. **Lock Clean Modules Permanently:** Add clean paths (`suggested_locked_clean_paths`) to `rule0.locked_clean_paths` in `.agents/rule0.json` — violations inside locked paths always fail immediately regardless of global caps.
+4. **Apply Decreasing-Only `ratchet_caps`:** Set `rule0.ratchet_caps` (`broad_except`, `silent_swallower`, `auto_default`, `private_import`, `hardcoded_path`, `runtime_airgap`) only for categories with legacy debt. Caps may only move **down** as burn-down PRs (`P0` → `P2`) land; delete each key once it reaches `0`.

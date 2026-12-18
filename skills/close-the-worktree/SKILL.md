@@ -38,10 +38,9 @@ If the repository defines a worktree cleanup command (e.g. `dev.sh clean` / `dev
 
 Execute removal with cwd outside the worktree (using `-c core.longpaths=true` for Windows compatibility):
 
-- **If the worktree contains initialized Git submodules (e.g. `.rule0`):** First verify `git status --porcelain --ignore-submodules=none` is empty and run `git -C "<worktree_path>" submodule deinit --all` (strictly **without** `-f` so dirty submodules fail closed). Because Git refuses plain `worktree remove` whenever a worktree admin directory contains a `modules/` dir, pass `--force` **only after** clean status, merged status, and `submodule deinit --all` have all succeeded:
+- **If the worktree contains initialized Git submodules (e.g. `.rule0`):** First verify `git status --porcelain --ignore-submodules=none` is empty and the branch is verified merged. Do **not** run `git submodule deinit --all` from the linked worktree (in repos without `extensions.worktreeConfig`, `deinit` removes `submodule.<name>.url` from the shared primary `.git/config` and silently unregisters the submodule in the primary checkout). Instead, once clean + merged verification succeeds, pass `--force --force` so Git cleanly removes the worktree and its admin `modules/` dir without mutating the primary repo's `.git/config`:
   ```bash
-  git -C "<worktree_path>" submodule deinit --all
-  git -C "<main_repo_root>" -c core.longpaths=true worktree remove --force "<worktree_path>"
+  git -C "<main_repo_root>" -c core.longpaths=true worktree remove --force --force "<worktree_path>"
   ```
 - **Otherwise (no submodules):**
   ```bash

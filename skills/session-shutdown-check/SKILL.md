@@ -18,6 +18,7 @@ Execute whenever the user types **`ssc`** or **`session shutdown check`** (case-
 
 ### 1. Conversation & Ephemeral Context (Lost Once Session Closes)
 - **Unlogged ideas, bugs, or Rule 0 follow-ups:** Draft ready-to-file issue specs (`title`, `area:*`, T-shirt size `XS`–`XL`, target files, queue lane).
+- **Defense-loop gaps (`LOOKING_FOR_TROUBLE.md` §5):** Flag any `P0`/`P1` or recurring bug class discovered this session that should be promoted to `scripts/rule0_repo_checks.py`, `docs/agents/DOMAIN_PROBES.md`, or upstream `rule0`.
 - **Unconfirmed next steps & promises:** Verify every agreed next step or check was actually executed with evidence.
 - **Unresolved decisions / pending authorizations:** Flag open `needs-decision` trade-offs, `"do the workaround"` gates, or pending merge/release/deploy approvals.
 - **Unlogged experiment runs:** Flag any benchmark, ablation, win, or `rejected_dead_end` discussed in chat not yet recorded in the repo's JSONL experiment ledger.
@@ -49,6 +50,7 @@ git log --oneline origin/main..HEAD
 
 ### 1. Chat & Ephemeral Context
 - [ ] / [x] Unlogged ideas, bugs, or Rule 0 follow-ups: <summary or "None">
+- [ ] / [x] Defense-loop gaps (new guard or `DOMAIN_PROBES.md` candidate): <summary or "None">
 - [ ] / [x] Unconfirmed next steps / promises: <summary or "None">
 - [ ] / [x] Unresolved decisions / pending approvals: <summary or "None">
 - [ ] / [x] Unlogged experiment ledger runs: <summary or "None">

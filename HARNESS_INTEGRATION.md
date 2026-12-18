@@ -10,8 +10,10 @@ Mount `rule0` at `.rule0/` inside a consumer repository, pinned to an explicit S
 
 ```bash
 git submodule add https://github.com/rwalsh849/rule0.git .rule0
-git -C .rule0 checkout v0.3.0
+git -C .rule0 checkout v0.4.0
 ```
+
+For existing ("brownfield") repositories or first-time setup, run the Cold-Start Onboarding skill ([`skills/adopt-rule0/SKILL.md`](skills/adopt-rule0/SKILL.md)) and `python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json` to generate `.agents/rule0.json`, a tailored `docs/agents/DOMAIN_PROBES.md`, and decreasing-only brownfield ratchets (`locked_clean_paths` + `ratchet_caps`) without weakening `--check-diff` on new code.
 
 Then add two thin files inside the consumer repository:
 1. **`.agents/rule0.json`** — Declarative repo settings (`scan_dirs`, `area_labels`, `seam_files`, `venv_candidates`, `extra_checks_module`).

@@ -1,17 +1,24 @@
 ---
 name: looking-for-trouble
-description: Proactive full-codebase and live-system audit combining GitHub issue history, deterministic Rule 0 AST/swallower sweeps, cold-context deep review, and standardized 4-bucket P0-P2 triage.
+description: Proactive full-codebase and live-system audit combining cold-start domain-probe calibration, GitHub issue history harvest, deterministic Rule 0 AST/swallower sweeps, cold-context deep review, standardized 4-bucket P0-P2 triage, and the Defect-to-Defense feedback loop.
 ---
 
 # Looking-for-Trouble Proactive Audit (`looking-for-trouble`)
 
-Execute the unified methodology defined in `standards/LOOKING_FOR_TROUBLE.md` paired with the repository's domain probe checklist.
+Execute the unified methodology defined in `standards/LOOKING_FOR_TROUBLE.md` paired with the repository's domain probe checklist (`rule0.domain_probes_doc`, default `docs/agents/DOMAIN_PROBES.md`).
 
-## Step 1 — Baseline Commit & Historical Memory
+## Step 0 — Cold-Start Domain-Probe Calibration (If Checklist Is Missing)
+
+Check whether the configured domain probes file (`rule0.domain_probes_doc`, default `docs/agents/DOMAIN_PROBES.md`) exists:
+- **If present:** Load it and proceed directly to Step 1.
+- **If missing (cold start on a newly attached repository):** Do **not** guess generic probes in silence. Run the read-only discovery pass from `skills/adopt-rule0/SKILL.md` Step 2 (inspect architecture, external dependencies, safety/data/runtime boundaries, and recent bug commits/issues), draft a starter `docs/agents/DOMAIN_PROBES.md` (using the 4-line probe schema), and confirm it with the user before running Step 3.
+
+## Step 1 — Baseline Commit, Historical Memory & Defense-Loop Harvest
 
 1. Record the audited release/commit SHA and diff against `origin/main` (and `origin/integrate/train` if active).
 2. Pull recent open & closed GitHub issues (`gh issue list --state all --limit 100 --json number,title,state,labels,url`) plus any experiment ledger / changelog history so already-tracked or fixed items are never duplicated.
-3. **Fail closed:** If the baseline SHA or issue history cannot be fetched, report the baseline as unverified and do not claim findings as confirmed `NEW`.
+3. **Defect-to-Defense Harvest:** Inspect recently closed `P0`/`P1` bug or incident issues/PRs since the last audit. Note any recurring failure class discovered *outside* `looking-for-trouble` that is not yet covered by `scripts/rule0_repo_checks.py` or `docs/agents/DOMAIN_PROBES.md` — include it in Step 3's sibling sweep and propose promoting it in Step 4.
+4. **Fail closed:** If the baseline SHA or issue history cannot be fetched, report the baseline as unverified and do not claim findings as confirmed `NEW`.
 
 ## Step 2 — Deterministic Rule 0 & Swallower Sweep
 
@@ -21,11 +28,13 @@ python3 <rule0>/rule0/guard.py --repo-root . --list-swallowers <scan_dirs>
 python3 <rule0>/rule0/guard.py --repo-root . --list-data-swallowers <scan_dirs>
 ```
 
+*(On brownfield repos using `ratchet_caps`, also run `--baseline-report` to verify whether any cap can be tightened downward or any clean directory locked in `locked_clean_paths`.)*
+
 ## Step 3 — Cold-Context Deep Domain Probes
 
-Dispatch a zero-backstory read-only review pass across the repository's configured source directories and domain-specific probe checklist (e.g., safety invariants, sim/flight parity, serving/media invariants, destructive cleanup fail-closed paths, test & ledger integrity). Write any temporary audit scripts strictly outside the Git working tree.
+Dispatch a zero-backstory read-only review pass across the repository's configured source directories, `docs/agents/DOMAIN_PROBES.md`, and any newly harvested sibling failure classes from Step 1. Write any temporary audit scripts strictly outside the Git working tree.
 
-## Step 4 — Four-Bucket `P0`–`P2` Report & Approval Gate
+## Step 4 — Four-Bucket `P0`–`P2` Report, Defense-Loop Proposals & Approval Gate
 
 Bucket every confirmed finding anchored to exact `file:line`, upstream trigger, and concrete impact into:
 1. **`NEW`** (`P0` → `P1` → `P2`, with `area:*`, T-shirt size, target files, queue lane, and Rule 0 pre-edit contract)
@@ -33,4 +42,6 @@ Bucket every confirmed finding anchored to exact `file:line`, upstream trigger, 
 3. **`Fixed on main / integrate/train`** (fixing SHA/PR, no new ticket)
 4. **`Regressed`** (clickable URL to closed issue + repro proof)
 
-Present numbered proposed actions and wait for explicit user approval before creating or commenting on GitHub issues (unless explicitly pre-authorized).
+Include a concise **Defense-Loop Candidates** section proposing any newly discovered failure class to promote into `scripts/rule0_repo_checks.py`, `docs/agents/DOMAIN_PROBES.md`, or upstream `rule0` (and any already-automated probe ready to prune from `DOMAIN_PROBES.md`).
+
+Present numbered proposed actions and wait for explicit user approval before creating or commenting on GitHub issues or mutating probe files (unless explicitly pre-authorized).

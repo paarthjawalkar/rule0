@@ -116,6 +116,16 @@ class TestWorktreeCleanup(unittest.TestCase):
             self.assertFalse(sub_wt.exists())
             self.assertIn("feat/sub-merged", res["deleted_branches"])
 
+            # Regression test: removing a linked submodule worktree MUST preserve primary repo's
+            # `.git/config` submodule registration (leading space in `git submodule status`, not `-`).
+            sub_status = subprocess.run(
+                ["git", "-C", str(primary), "submodule", "status"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertTrue(sub_status.startswith(" "), f"Primary submodule was unregistered: {sub_status!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
