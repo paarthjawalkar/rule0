@@ -2,6 +2,15 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.5.1 — Plugin Cache Isolation, `use_cache` Forwarding & Warm-Run Cache Efficiency
+
+- **Collision-Free Plugin Cache Helper (`rule0/guard.py`, `HARNESS_INTEGRATION.md`):**
+  - Added public `resolve_plugin_cache_path(repo_root, plugin_name)` returning `<gitdir>/rule0_plugin_<name>_cache.json` so repo-specific `extra_checks_module` plugins never clobber `rule0/guard.py`'s `<gitdir>/rule0_ast_cache.json`.
+- **Clean `use_cache` Forwarding to Plugins (`rule0/guard.py`):**
+  - Inspects `audit_repo` signature and passes `use_cache=<bool>` cleanly when accepted (preserving 2-arg `audit_repo(repo_root, config)` backwards compatibility), eliminating the need for plugins to inspect `sys.argv` for `--no-cache`.
+- **Warm-Run Cache Efficiency (`rule0/guard.py`):**
+  - Included `rule0/config.py` in `_guard_cache_key()` and skipped redundant disk rewrites of `<gitdir>/rule0_ast_cache.json` when cached entries are unchanged.
+
 ## 0.5.0 — Spec-Driven Iterative Development (SDID) Multi-Ledger, Typed Evidence & AST Graph Bridge
 
 - **SDID Naming (`standards/SDID.md`, `README.md`, `AGENTS.md`, `skills/spec-distill-and-audit/SKILL.md`):**

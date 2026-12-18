@@ -18,6 +18,7 @@ from rule0.guard import (
     check_pr_integration_command_guard,
     classify_release_cmd,
     handle_hook_payload,
+    resolve_plugin_cache_path,
 )
 
 
@@ -464,6 +465,59 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             )
             cap_v = audit_repo_rule0_invariants(root, use_cache=False)
             self.assertTrue(any("[RatchetCapExceeded]" in v for v in cap_v))
+
+    def test_v051_plugin_cache_isolation_use_cache_forwarding_and_warm_no_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / "scripts").mkdir()
+            (root / "src" / "clean.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "scripts" / "cache_aware_plugin.py").write_text(
+                "def audit_repo(repo_root, config, *, use_cache=True):\n"
+                "    return [f'[PluginCacheFlag] use_cache={use_cache}']\n",
+                encoding="utf-8",
+            )
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src"],
+                            "strict_src_dirs": ["src"],
+                            "use_ast_cache": True,
+                            "extra_checks_module": "scripts/cache_aware_plugin.py",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "init")
+
+            # 1. Collision-free plugin cache path never equals rule0_ast_cache.json
+            plugin_cache = resolve_plugin_cache_path(root, "repo_checks")
+            self.assertIsNotNone(plugin_cache)
+            assert plugin_cache is not None
+            self.assertEqual(plugin_cache.name, "rule0_plugin_repo_checks_cache.json")
+            self.assertNotEqual(plugin_cache.name, "rule0_ast_cache.json")
+            with self.assertRaises(ValueError):
+                resolve_plugin_cache_path(root, "...")
+
+            # 2. use_cache flag is forwarded accurately to cache-aware plugins (warm=True, cold=False)
+            warm_v = audit_repo_rule0_invariants(root, use_cache=True)
+            self.assertIn("[PluginCacheFlag] use_cache=True", warm_v)
+            cold_v = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertIn("[PluginCacheFlag] use_cache=False", cold_v)
+
+            # 3. Unchanged warm run does not rewrite rule0_ast_cache.json unnecessarily
+            cache_file = root / ".git" / "rule0_ast_cache.json"
+            self.assertTrue(cache_file.is_file())
+            first_inode = cache_file.stat().st_ino
+            first_mtime = cache_file.stat().st_mtime_ns
+            audit_repo_rule0_invariants(root, use_cache=True)
+            self.assertEqual(cache_file.stat().st_ino, first_inode)
+            self.assertEqual(cache_file.stat().st_mtime_ns, first_mtime)
 
 
 if __name__ == "__main__":

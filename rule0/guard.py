@@ -14,6 +14,7 @@ import argparse
 import ast
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -496,6 +497,9 @@ def _check_dockerignore_airgap(root: Path, forbidden_prefixes: Sequence[str]) ->
 def _guard_cache_key(cfg: ProjectConfig) -> str:
     h = hashlib.sha256()
     h.update(Path(__file__).read_bytes())
+    cfg_mod_path = Path(__file__).with_name("config.py")
+    if cfg_mod_path.is_file():
+        h.update(cfg_mod_path.read_bytes())
     if cfg.config_path and cfg.config_path.is_file():
         h.update(cfg.config_path.read_bytes())
     return h.hexdigest()
@@ -508,14 +512,29 @@ def _resolve_ast_cache_path(repo_root: Path) -> Optional[Path]:
     return None
 
 
+def resolve_plugin_cache_path(repo_root: Path, plugin_name: str) -> Optional[Path]:
+    """Return a collision-free cache path under `<gitdir>` for an `extra_checks_module` plugin.
+
+    Prevents repo-specific check plugins from clobbering `<gitdir>/rule0_ast_cache.json`
+    (which is owned exclusively by `rule0/guard.py`).
+    """
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(plugin_name or "").strip()).strip("._")
+    if not safe:
+        raise ValueError("plugin_name must contain at least one alphanumeric character")
+    git_dir = _resolve_git_dir(repo_root)
+    if git_dir is not None:
+        return git_dir / f"rule0_plugin_{safe}_cache.json"
+    return None
+
+
 def _file_sig(path: Path) -> List[int]:
     st = path.stat()
     return [int(st.st_mtime_ns), int(st.st_size)]
 
 
-def _load_ast_cache(cache_path: Optional[Path], cache_key: str) -> Dict[str, Any]:
+def _load_ast_cache(cache_path: Optional[Path], cache_key: str) -> Tuple[Dict[str, Any], bool]:
     if cache_path is None or not cache_path.is_file():
-        return {}
+        return {}, False
     try:
         doc = json.loads(cache_path.read_text(encoding="utf-8"))
         if (
@@ -524,10 +543,10 @@ def _load_ast_cache(cache_path: Optional[Path], cache_key: str) -> Dict[str, Any
             and doc.get("python_version") == list(sys.version_info[:2])
             and isinstance(doc.get("files"), dict)
         ):
-            return dict(doc["files"])
+            return dict(doc["files"]), True
     except (OSError, ValueError):
-        return {}
-    return {}
+        return {}, False
+    return {}, False
 
 
 def _save_ast_cache(cache_path: Optional[Path], cache_key: str, files_map: Dict[str, Any]) -> None:
@@ -605,7 +624,7 @@ def _collect_ast_category_findings(
     cache_enabled = bool(use_cache and r0.use_ast_cache)
     cache_path = _resolve_ast_cache_path(root) if cache_enabled else None
     cache_key = _guard_cache_key(cfg) if cache_enabled else ""
-    cached_files = _load_ast_cache(cache_path, cache_key) if cache_enabled else {}
+    cached_files, cache_loaded = _load_ast_cache(cache_path, cache_key) if cache_enabled else ({}, False)
     next_cache: Dict[str, Any] = {}
 
     seen_files: Set[Path] = set()
@@ -688,7 +707,7 @@ def _collect_ast_category_findings(
                     )
                 )
 
-    if cache_enabled:
+    if cache_enabled and (not cache_loaded or next_cache != cached_files):
         _save_ast_cache(cache_path, cache_key, next_cache)
 
     return syntax_violations, by_category, scanned_rels
@@ -828,7 +847,16 @@ def audit_repo_rule0_invariants(
                     f"[ExtraChecksInvalid] {r0.extra_checks_module} must expose callable `audit_repo(repo_root, config)`"
                 )
             else:
-                extra_findings = audit_fn(root, cfg)
+                effective_use_cache = bool(use_cache and r0.use_ast_cache)
+                sig = inspect.signature(audit_fn)
+                accepts_use_cache = "use_cache" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                extra_findings = (
+                    audit_fn(root, cfg, use_cache=effective_use_cache)
+                    if accepts_use_cache
+                    else audit_fn(root, cfg)
+                )
                 violations.extend(str(item) for item in extra_findings)
         except (OSError, ImportError, ConfigError, ValueError, RuntimeError) as exc:
             violations.append(f"[ExtraChecksFailClosed] Failed running {r0.extra_checks_module}: {exc}")
