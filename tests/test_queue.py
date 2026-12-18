@@ -1,12 +1,12 @@
-"""Unit tests for core.work_queue locking, area inference, and GitHub API workflows."""
+"""Unit tests for rule0.queue locking, area inference, and GitHub API workflows."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import unittest
 
-from core.config import load_devkit_config
-from core.work_queue import (
+from rule0.config import load_config
+from rule0.queue import (
     WorkQueueError,
     claim_issue,
     complete_issue,
@@ -18,14 +18,14 @@ from core.work_queue import (
     targets_overlap,
 )
 
-DEVKIT_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestWorkQueue(unittest.TestCase):
     def setUp(self) -> None:
-        self.sample_cfg = load_devkit_config(
-            DEVKIT_ROOT,
-            config_path=DEVKIT_ROOT / "examples" / "single-package" / "devkit.json",
+        self.sample_cfg = load_config(
+            REPO_ROOT,
+            config_path=REPO_ROOT / "examples" / "single-package" / "rule0.json",
         )
 
     def test_area_inference_and_seam_exclusion(self) -> None:

@@ -1,4 +1,4 @@
-"""Unit tests for core.ledger_core JSONL ledger, provenance, and golden checkpoint vault."""
+"""Unit tests for rule0.ledger JSONL ledger, provenance, and golden checkpoint vault."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from core.ledger_core import (
+from rule0.ledger import (
     collect_git_provenance,
     flatten_numeric_metrics,
     load_ledger_entries,

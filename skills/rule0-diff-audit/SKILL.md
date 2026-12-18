@@ -12,8 +12,8 @@ Run this 3-step audit whenever production code or agent governance files changed
 Run against the target repository root:
 
 ```bash
-python3 <devkit>/core/rule0_guard.py --repo-root . --check
-python3 <devkit>/core/rule0_guard.py --repo-root . --check-diff
+python3 <rule0>/rule0/guard.py --repo-root . --check
+python3 <rule0>/rule0/guard.py --repo-root . --check-diff
 ```
 
 *(Pass `--no-cache` before merging/pushing to `main` or cutting a release; pass `--base-ref origin/integrate/train` when branching off a rolling integration train.)* Confirm exit code `0` and `0` violations.
@@ -30,7 +30,7 @@ Audit specifically for:
 3. Unannotated broad `except Exception:` / bare `except:`, silent data-corruption swallowers, `="auto"` downgrades, or unjustified `# rule0-ok:` boundary comments
 4. Cross-module private (`_`) imports or leftover backwards-compatibility shims
 5. Weakened test assertions or mocks hiding failures
-6. Repo-specific invariants declared in the project's `AGENTS.md` / `.agents/devkit.json`
+6. Repo-specific invariants declared in the project's `AGENTS.md` / `.agents/rule0.json`
 
 Classify every finding and act immediately without asking `"should I fix or log this?"`:
 - **`FIX_NOW`:** Fix every diff-introduced violation/fallback/shim AND any unambiguous `XS` pre-existing fallback in touched files right now, update callers/tests, and re-run Step 1.
@@ -40,6 +40,6 @@ Classify every finding and act immediately without asking `"should I fix or log 
 ## Step 3 — Stamp the Audited Diff Hash
 
 ```bash
-python3 <devkit>/core/rule0_guard.py --repo-root . --stamp-diff
+python3 <rule0>/rule0/guard.py --repo-root . --stamp-diff
 ```
 *(Pass `--artifact-dir "<ArtifactDir>"` when your harness uses an artifact directory.)*

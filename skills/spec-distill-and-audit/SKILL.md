@@ -5,13 +5,13 @@ description: Distill empirical code spikes, UI prototypes, experiment ledger run
 
 # Evidence-Backed Spec Distillation & Clean-Room Audit (`spec-distill-and-audit`)
 
-Execute the Two-Stroke SDD methodology defined in `standards/EVIDENCE_BACKED_SDD.md` using `core/spec_guard.py`.
+Execute the Two-Stroke SDD methodology defined in `standards/EVIDENCE_BACKED_SDD.md` using `rule0/spec.py`.
 
 ---
 
 ## Step 1 — Gather Empirical Evidence & Historical Provenance (Stroke 1)
 
-1. Inspect the repository's experiment ledger (`core/ledger_core.py`) to collect exact `run_id`s for promoted baselines, Pareto trade-offs, and `rejected_dead_end` experiments.
+1. Inspect the repository's experiment ledger (`rule0/ledger.py`) to collect exact `run_id`s for promoted baselines, Pareto trade-offs, and `rejected_dead_end` experiments.
 2. When distilling existing features retroactively, pull closed/merged GitHub issues and PRs (`gh issue list --state all`, `gh pr list --state merged`) so every capability and decision records `source_issues` and `source_prs`.
 3. Never invent thresholds, tolerances, or evidence references from memory; anchor every claim to real measured runs or verified commits.
 
@@ -36,13 +36,13 @@ Execute the Two-Stroke SDD methodology defined in `standards/EVIDENCE_BACKED_SDD
 
 ## Step 3 — Validate & Compile Deterministic Indexes
 
-Run `core/spec_guard.py` against the repository root:
+Run `rule0/spec.py` against the repository root:
 
 ```bash
-python3 <devkit>/core/spec_guard.py --repo-root . --check --ledger-path <ledger.jsonl>
-python3 <devkit>/core/spec_guard.py --repo-root . --compile-index
-python3 <devkit>/core/spec_guard.py --repo-root . --check --check-index-fresh --ledger-path <ledger.jsonl>
-python3 <devkit>/core/spec_guard.py --repo-root . --coverage-report --json
+python3 <rule0>/rule0/spec.py --repo-root . --check --ledger-path <ledger.jsonl>
+python3 <rule0>/rule0/spec.py --repo-root . --compile-index
+python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --ledger-path <ledger.jsonl>
+python3 <rule0>/rule0/spec.py --repo-root . --coverage-report --json
 ```
 
 *(Omit `--ledger-path` only if the repository has no experiment ledger yet.)* Fix all validation errors fail-closed before proceeding.

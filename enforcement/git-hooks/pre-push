@@ -1,15 +1,15 @@
 #!/usr/bin/env sh
-# Portable pre-push hook enforcing cold (--no-cache) Rule 0 checks across ANY coding harness.
+# Portable pre-push hook enforcing cold (--no-cache) rule0 checks across ANY coding harness.
 set -eu
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-DEVKIT_DIR="${AGENT_DEVKIT_DIR:-$REPO_ROOT/.agent-devkit}"
+RULE0_DIR="${RULE0_DIR:-$REPO_ROOT/.rule0}"
 
-if [ ! -f "$DEVKIT_DIR/core/rule0_guard.py" ]; then
-  if [ -f "$REPO_ROOT/core/rule0_guard.py" ]; then
-    DEVKIT_DIR="$REPO_ROOT"
+if [ ! -f "$RULE0_DIR/rule0/guard.py" ]; then
+  if [ -f "$REPO_ROOT/rule0/guard.py" ]; then
+    RULE0_DIR="$REPO_ROOT"
   else
-    echo "ERROR [Rule 0 pre-push]: agent-devkit not found at $DEVKIT_DIR (set AGENT_DEVKIT_DIR or initialize submodule)." >&2
+    echo "ERROR [Rule 0 pre-push]: rule0 not found at $RULE0_DIR (set RULE0_DIR or initialize submodule)." >&2
     exit 1
   fi
 fi
@@ -19,4 +19,4 @@ if ! command -v "$PY_BIN" >/dev/null 2>&1; then
   PY_BIN="python"
 fi
 
-"$PY_BIN" "$DEVKIT_DIR/core/rule0_guard.py" --repo-root "$REPO_ROOT" --check --no-cache --check-diff
+"$PY_BIN" "$RULE0_DIR/rule0/guard.py" --repo-root "$REPO_ROOT" --check --no-cache --check-diff

@@ -1,4 +1,4 @@
-"""Unit tests for core.hook_python candidate interpreter discovery."""
+"""Unit tests for rule0.hook_python candidate interpreter discovery."""
 
 from __future__ import annotations
 
@@ -7,15 +7,15 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from core.hook_python import candidate_python_paths
+from rule0.hook_python import candidate_python_paths
 
 
 class TestHookPython(unittest.TestCase):
-    def test_reads_venv_candidates_from_devkit_json(self) -> None:
+    def test_reads_venv_candidates_from_rule0_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / ".agents").mkdir()
-            (root / ".agents" / "devkit.json").write_text(
+            (root / ".agents" / "rule0.json").write_text(
                 json.dumps({"schema_version": "1.0", "venv_candidates": [".custom_venv", "backend/.venv"]}),
                 encoding="utf-8",
             )

@@ -1,6 +1,6 @@
 # Rule 0 — Zero Hacks, Fail-Closed Defaults & Fallback Policy
 
-> Universal standard enforceable across any coding harness via `core/rule0_guard.py`, Git hooks, CI, and cold-context diff audits.
+> Universal standard enforceable across any coding harness via `rule0/guard.py`, Git hooks, CI, and cold-context diff audits.
 
 ---
 
@@ -43,7 +43,7 @@ Classify every finding during pre-completion diff review without asking `"should
 ## 4. Verbal Gate & Four Mechanical Enforcement Layers
 
 - **Explicit Verbal Gate (`"do the workaround"`):** If blocked without user authorization, STOP, label the option a workaround, explain why the clean fix is blocked and its downsides, and wait until the user explicitly writes **`"do the workaround"`**, **`"use the hack"`**, or **`"approved workaround"`**.
-- **L1 (Deterministic CLI & Unit Tests):** `core/rule0_guard.py --check --check-diff` + repo-specific plugin (`rule0.extra_checks_module`).
+- **L1 (Deterministic CLI & Unit Tests):** `rule0/guard.py --check --check-diff` + repo-specific plugin (`rule0.extra_checks_module`).
 - **L2 (Mechanical Pre-Commit / CI / Lifecycle Hooks):** Portable Git `pre-commit`/`pre-push` hooks + GitHub Actions CI + optional harness lifecycle hooks (e.g., Antigravity `PreToolUse` / `Stop`).
 - **L3 (Cold-Context Diff Audit):** Zero-backstory diff review using [`skills/rule0-diff-audit/SKILL.md`](../skills/rule0-diff-audit/SKILL.md).
 - **L4 (Instruction Token Budget):** Every `AGENTS.md` file stays strictly `< 24,000` bytes so harnesses never truncate operational rules.

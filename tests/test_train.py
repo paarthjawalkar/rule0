@@ -1,4 +1,4 @@
-"""Unit tests for core.train_sweep config-driven rolling integration sweep."""
+"""Unit tests for rule0.train config-driven rolling integration sweep."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from core.train_sweep import CommandResult, TrainSweepError, run_sweep
+from rule0.train import CommandResult, TrainSweepError, run_sweep
 
 
 class TestTrainSweep(unittest.TestCase):
@@ -64,7 +64,7 @@ class TestTrainSweep(unittest.TestCase):
                 return CommandResult(0, stdout="")
             if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "HEAD":
                 return CommandResult(0, stdout="merged222\n")
-            if any("rule0_guard.py" in str(x) for x in cmd):
+            if any("guard.py" in str(x) for x in cmd):
                 return CommandResult(1, stdout="VIOLATION: bad except\n")
             return CommandResult(0)
 

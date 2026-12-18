@@ -16,9 +16,9 @@ Execute the unified methodology defined in `standards/LOOKING_FOR_TROUBLE.md` pa
 ## Step 2 — Deterministic Rule 0 & Swallower Sweep
 
 ```bash
-python3 <devkit>/core/rule0_guard.py --repo-root . --check --no-cache
-python3 <devkit>/core/rule0_guard.py --repo-root . --list-swallowers <scan_dirs>
-python3 <devkit>/core/rule0_guard.py --repo-root . --list-data-swallowers <scan_dirs>
+python3 <rule0>/rule0/guard.py --repo-root . --check --no-cache
+python3 <rule0>/rule0/guard.py --repo-root . --list-swallowers <scan_dirs>
+python3 <rule0>/rule0/guard.py --repo-root . --list-data-swallowers <scan_dirs>
 ```
 
 ## Step 3 — Cold-Context Deep Domain Probes

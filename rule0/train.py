@@ -3,11 +3,11 @@
 Automates the rolling integration batch sweep in one command:
   1. Fail-closed clean-tree check, `git fetch origin --prune`, `origin/main` out-of-band drift
      detection, and local `<base>` sync to `origin/<base>`.
-  2. `work_queue.py retarget-pr <pr> --base <base>` (optional), `git fetch origin pull/<pr>/head:pr-<pr>`,
+  2. `rule0/queue.py retarget-pr <pr> --base <base>` (optional), `git fetch origin pull/<pr>/head:pr-<pr>`,
      and `git merge --no-ff pr-<pr>` (aborting cleanly with structured conflict diagnostics on failure).
-  3. Combined-tree validation (`compileall`, cold `rule0_guard.py --check --no-cache`, pytest, and any
+  3. Combined-tree validation (`compileall`, cold `rule0/guard.py --check --no-cache`, pytest, and any
      repo-configured `train.extra_validation_commands`).
-  4. Optional `git push origin <base>` and `work_queue.py mark-integrated` unlock.
+  4. Optional `git push origin <base>` and `rule0/queue.py mark-integrated` unlock.
   5. Compact structured JSON summary for coordinators, workers, or CI.
 """
 
@@ -29,7 +29,7 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from core.config import DevkitConfig, load_devkit_config
+from rule0.config import ProjectConfig, load_config
 
 _MAIN_MERGE_SUBJECT_RE = re.compile(
     r"^Merge (?:remote-tracking branch 'origin/main'|branch 'main'|origin/main)\b"
@@ -306,7 +306,7 @@ def _run_validation_suite(
     runner: CommandRunner,
     repo_dir: Path,
     python_exe: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     tests: Sequence[str],
     xdist_workers: int,
     skip_full_tests: bool,
@@ -321,7 +321,7 @@ def _run_validation_suite(
             details={"stage": "compileall"},
         )
 
-    rule0_script = _resolve_helper_script(repo_dir, tcfg.rule0_guard_script, "rule0_guard.py")
+    rule0_script = _resolve_helper_script(repo_dir, tcfg.guard_script, "guard.py")
     rule0_cmd = [python_exe, str(rule0_script), "--repo-root", str(repo_dir), "--check", "--no-cache"]
     rule0_res = runner(rule0_cmd, repo_dir, None)
     if rule0_res.returncode != 0:
@@ -377,13 +377,13 @@ def run_sweep(
     merge_main: bool = False,
     drift_cap_prs: Optional[int] = None,
     repo_dir: Optional[Path] = None,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
     python_exe: Optional[str] = None,
     runner: CommandRunner = default_command_runner,
 ) -> Dict[str, Any]:
     """Execute a deterministic, fail-closed merge-train sweep and return structured JSON telemetry."""
     resolved_repo = Path(repo_dir or ".").resolve()
-    cfg = config if config is not None else load_devkit_config(resolved_repo)
+    cfg = config if config is not None else load_config(resolved_repo)
     eff_base = base if base is not None else cfg.train.base_branch
     eff_xdist = xdist_workers if xdist_workers is not None else cfg.train.xdist_workers
     eff_drift = drift_cap_prs if drift_cap_prs is not None else cfg.train.drift_cap_prs
@@ -393,7 +393,7 @@ def run_sweep(
     )
     py = python_exe or sys.executable
     queue_script = None if skip_retarget else _resolve_helper_script(
-        resolved_repo, cfg.train.work_queue_script, "work_queue.py"
+        resolved_repo, cfg.train.queue_script, "queue.py"
     )
 
     _ensure_clean_tree(runner, resolved_repo)
@@ -449,7 +449,7 @@ def run_sweep(
     unlocked_issues: List[Dict[str, Any]] = []
     marked_issues: List[int] = []
     if clean_issues:
-        eff_q = _resolve_helper_script(resolved_repo, cfg.train.work_queue_script, "work_queue.py")
+        eff_q = _resolve_helper_script(resolved_repo, cfg.train.queue_script, "queue.py")
         cmd = [
             py,
             str(eff_q),
@@ -510,7 +510,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         repo_path = Path(args.repo_dir).resolve()
-        cfg = load_devkit_config(repo_path, config_path=Path(args.config) if args.config else None)
+        cfg = load_config(repo_path, config_path=Path(args.config) if args.config else None)
         summary = run_sweep(
             prs=args.prs,
             base=args.base,

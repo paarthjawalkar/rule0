@@ -1,6 +1,6 @@
 """Example repository-specific Rule 0 extension plugin (`scripts/rule0_repo_checks.py`).
 
-Loaded dynamically by `agent-devkit/core/rule0_guard.py` when declared in `.agents/devkit.json`:
+Loaded dynamically by `rule0/guard.py` when declared in `.agents/rule0.json`:
   `"extra_checks_module": "scripts/rule0_repo_checks.py"`
 """
 

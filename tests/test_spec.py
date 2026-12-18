@@ -1,4 +1,4 @@
-"""Unit tests for core.spec_guard (5-layer Evidence-Backed SDD validator & index compiler)."""
+"""Unit tests for rule0.spec (5-layer Evidence-Backed SDD validator & index compiler)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from core.ledger_core import upsert_experiment_run
-from core.spec_guard import (
+from rule0.ledger import upsert_experiment_run
+from rule0.spec import (
     SpecGuardError,
     check_index_fresh,
     compile_index,

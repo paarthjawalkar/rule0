@@ -1,4 +1,4 @@
-"""Fail-closed per-repository configuration loader for `.agents/devkit.json` / `.devkit.json`.
+"""Fail-closed per-repository configuration loader for `.agents/rule0.json` / `.rule0.json`.
 
 Pure Python standard library (`0s` startup in hooks, Git hooks, CI, and remote sandboxes).
 """
@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CONFIG_CANDIDATE_RELPATHS: Tuple[str, ...] = (
-    ".agents/devkit.json",
-    ".devkit.json",
+    ".agents/rule0.json",
+    ".rule0.json",
 )
 
 DEFAULT_SKIP_DIRS: Tuple[str, ...] = (
@@ -56,7 +56,7 @@ DEFAULT_WATCH_PATHS: Tuple[str, ...] = (
     "scripts",
     "backend",
     "frontend/src",
-    "core",
+    "rule0",
     "AGENTS.md",
     ".agents",
     "docs/agents",
@@ -69,42 +69,42 @@ DEFAULT_VENV_CANDIDATES: Tuple[str, ...] = (
 )
 
 
-class DevkitConfigError(ValueError):
-    """Raised fail-closed when a repository's devkit configuration is invalid or unreadable."""
+class ConfigError(ValueError):
+    """Raised fail-closed when a repository's Rule 0 configuration is invalid or unreadable."""
 
 
 def _require_str(raw: Any, field_name: str, *, allow_empty: bool = False) -> str:
     if not isinstance(raw, str):
-        raise DevkitConfigError(f"Config field {field_name!r} must be a string, got {type(raw).__name__}")
+        raise ConfigError(f"Config field {field_name!r} must be a string, got {type(raw).__name__}")
     val = raw.strip()
     if not allow_empty and not val:
-        raise DevkitConfigError(f"Config field {field_name!r} must be a non-empty string")
+        raise ConfigError(f"Config field {field_name!r} must be a non-empty string")
     return val
 
 
 def _require_bool(raw: Any, field_name: str) -> bool:
     if not isinstance(raw, bool):
-        raise DevkitConfigError(f"Config field {field_name!r} must be a boolean, got {type(raw).__name__}")
+        raise ConfigError(f"Config field {field_name!r} must be a boolean, got {type(raw).__name__}")
     return raw
 
 
 def _require_int(raw: Any, field_name: str, *, minimum: int = 1) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
-        raise DevkitConfigError(f"Config field {field_name!r} must be an integer, got {type(raw).__name__}")
+        raise ConfigError(f"Config field {field_name!r} must be an integer, got {type(raw).__name__}")
     if raw < minimum:
-        raise DevkitConfigError(f"Config field {field_name!r} must be >= {minimum}, got {raw}")
+        raise ConfigError(f"Config field {field_name!r} must be >= {minimum}, got {raw}")
     return raw
 
 
 def _require_str_tuple(raw: Any, field_name: str) -> Tuple[str, ...]:
     if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
-        raise DevkitConfigError(f"Config field {field_name!r} must be a list of non-empty strings")
+        raise ConfigError(f"Config field {field_name!r} must be a list of non-empty strings")
     return tuple(item.strip() for item in raw)
 
 
 def _require_mapping(raw: Any, field_name: str) -> Mapping[str, Any]:
     if not isinstance(raw, dict):
-        raise DevkitConfigError(f"Config field {field_name!r} must be a JSON object, got {type(raw).__name__}")
+        raise ConfigError(f"Config field {field_name!r} must be a JSON object, got {type(raw).__name__}")
     return raw
 
 
@@ -149,7 +149,7 @@ class QueueConfig:
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Declarative rolling integration train (`train_sweep.py`) settings."""
+    """Declarative rolling integration train (`rule0/train.py`) settings."""
 
     base_branch: str = "integrate/train"
     drift_cap_prs: int = 15
@@ -157,8 +157,8 @@ class TrainConfig:
     pytest_extra_args: Tuple[str, ...] = ()
     pytest_env: Dict[str, str] = field(default_factory=dict)
     xdist_workers: int = 0
-    rule0_guard_script: Optional[str] = None
-    work_queue_script: Optional[str] = None
+    guard_script: Optional[str] = None
+    queue_script: Optional[str] = None
     extra_validation_commands: Tuple[str, ...] = ()
 
 
@@ -187,13 +187,13 @@ class LedgerConfig:
 
     default_ledger_relpath: str = "experiments/ledger.jsonl"
     default_markdown_relpath: str = "experiments/LEDGER.md"
-    vault_root_env_var: str = "DEVKIT_CHECKPOINT_VAULT_ROOT"
-    mlflow_uri_env_var: str = "DEVKIT_MLFLOW_TRACKING_URI"
+    vault_root_env_var: str = "RULE0_CHECKPOINT_VAULT_ROOT"
+    mlflow_uri_env_var: str = "RULE0_MLFLOW_TRACKING_URI"
     provenance_watch_paths: Tuple[str, ...] = ("src", "scripts", "backend")
 
 
 @dataclass(frozen=True)
-class DevkitConfig:
+class ProjectConfig:
     """Top-level parsed repository configuration."""
 
     schema_version: str = "1.0"
@@ -254,8 +254,8 @@ _KNOWN_TRAIN_KEYS = frozenset(
         "pytest_extra_args",
         "pytest_env",
         "xdist_workers",
-        "rule0_guard_script",
-        "work_queue_script",
+        "guard_script",
+        "queue_script",
         "extra_validation_commands",
     }
 )
@@ -290,10 +290,10 @@ _KNOWN_LEDGER_KEYS = frozenset(
 def _reject_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str], section: str) -> None:
     unknown = sorted(set(raw.keys()) - allowed)
     if unknown:
-        raise DevkitConfigError(f"Unknown key(s) in {section}: {unknown}")
+        raise ConfigError(f"Unknown key(s) in {section}: {unknown}")
 
 
-def find_devkit_config_path(repo_root: Path) -> Optional[Path]:
+def find_config_path(repo_root: Path) -> Optional[Path]:
     """Return the first existing config manifest under ``repo_root``, or None."""
     root = Path(repo_root).resolve()
     for rel in CONFIG_CANDIDATE_RELPATHS:
@@ -430,12 +430,12 @@ def _parse_train_section(raw: Mapping[str, Any]) -> TrainConfig:
             pytest_env[_require_str(k, "train.pytest_env key")] = _require_str(
                 v, f"train.pytest_env[{k!r}]", allow_empty=True
             )
-    rule0_script = raw.get("rule0_guard_script")
-    if rule0_script is not None:
-        rule0_script = _require_str(rule0_script, "train.rule0_guard_script")
-    queue_script = raw.get("work_queue_script")
+    guard_script = raw.get("guard_script")
+    if guard_script is not None:
+        guard_script = _require_str(guard_script, "train.guard_script")
+    queue_script = raw.get("queue_script")
     if queue_script is not None:
-        queue_script = _require_str(queue_script, "train.work_queue_script")
+        queue_script = _require_str(queue_script, "train.queue_script")
     return TrainConfig(
         base_branch=_require_str(raw["base_branch"], "train.base_branch")
         if "base_branch" in raw
@@ -453,8 +453,8 @@ def _parse_train_section(raw: Mapping[str, Any]) -> TrainConfig:
         xdist_workers=_require_int(raw["xdist_workers"], "train.xdist_workers", minimum=0)
         if "xdist_workers" in raw
         else defaults.xdist_workers,
-        rule0_guard_script=rule0_script,
-        work_queue_script=queue_script,
+        guard_script=guard_script,
+        queue_script=queue_script,
         extra_validation_commands=_require_str_tuple(
             raw["extra_validation_commands"], "train.extra_validation_commands"
         )
@@ -540,42 +540,42 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
     )
 
 
-def load_devkit_config(
+def load_config(
     repo_root: Path,
     *,
     config_path: Optional[Path] = None,
     require_config: bool = False,
-) -> DevkitConfig:
-    """Load and validate a repository's devkit configuration (fail-closed on corrupt/unknown fields).
+) -> ProjectConfig:
+    """Load and validate a repository's Rule 0 configuration (fail-closed on corrupt/unknown fields).
 
-    When ``config_path`` is omitted and neither ``.agents/devkit.json`` nor ``.devkit.json``
+    When ``config_path`` is omitted and neither ``.agents/rule0.json`` nor ``.rule0.json``
     exists:
-      - If ``require_config=True``, raises ``DevkitConfigError``.
+      - If ``require_config=True``, raises ``ConfigError``.
       - Otherwise returns conservative defaults scoped to ``repo_root``.
     """
     root = Path(repo_root).resolve()
-    resolved_path = Path(config_path).resolve() if config_path is not None else find_devkit_config_path(root)
+    resolved_path = Path(config_path).resolve() if config_path is not None else find_config_path(root)
     if resolved_path is None:
         if require_config:
-            raise DevkitConfigError(
-                f"No devkit config found under {root} (expected one of {CONFIG_CANDIDATE_RELPATHS})"
+            raise ConfigError(
+                f"No Rule 0 config found under {root} (expected one of {CONFIG_CANDIDATE_RELPATHS})"
             )
-        return DevkitConfig(repo_name=root.name)
+        return ProjectConfig(repo_name=root.name)
     if not resolved_path.is_file():
-        raise DevkitConfigError(f"Explicit devkit config file does not exist: {resolved_path}")
+        raise ConfigError(f"Explicit Rule 0 config file does not exist: {resolved_path}")
 
     try:
         raw_text = resolved_path.read_text(encoding="utf-8")
         raw_doc = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DevkitConfigError(f"Failed to parse devkit config {resolved_path}: {exc}") from exc
+        raise ConfigError(f"Failed to parse Rule 0 config {resolved_path}: {exc}") from exc
 
     doc = _require_mapping(raw_doc, "root")
     _reject_unknown_keys(doc, _KNOWN_TOP_KEYS, "root")
 
     schema_version = _require_str(doc.get("schema_version", "1.0"), "schema_version")
     if schema_version != "1.0":
-        raise DevkitConfigError(f"Unsupported devkit config schema_version {schema_version!r}; expected '1.0'")
+        raise ConfigError(f"Unsupported Rule 0 config schema_version {schema_version!r}; expected '1.0'")
 
     repo_name = (
         _require_str(doc["repo_name"], "repo_name")
@@ -619,7 +619,7 @@ def load_devkit_config(
         else LedgerConfig()
     )
 
-    return DevkitConfig(
+    return ProjectConfig(
         schema_version=schema_version,
         repo_name=repo_name,
         github_repo=github_repo,

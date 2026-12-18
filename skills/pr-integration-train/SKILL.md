@@ -32,7 +32,7 @@ Use when integrating `>= 2` open PRs instead of merging PRs one-by-one directly 
    ```
    If a PR hits a semantic conflict or destabilizing failure, run `git merge --abort` (or `git reset --hard <sha-before-pr>`), defer that PR out of the train, and record the reason.
 3. **Validate Combined Tree Once:**
-   - Cold Rule 0 sweep: `python3 <devkit>/core/rule0_guard.py --repo-root . --check --no-cache`
+   - Cold Rule 0 sweep: `python3 <rule0>/rule0/guard.py --repo-root . --check --no-cache`
    - Repo-configured unit, build, security/CVE, and integration suites.
 4. **Minimal Cross-PR Fixups (If Needed):** Commit clean root-cause alignment directly on the train branch and run `rule0-diff-audit`.
 5. **Present Manifest & Promote After Explicit Approval:**

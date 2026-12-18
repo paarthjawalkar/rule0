@@ -39,7 +39,7 @@
     "use_ast_cache": true,
     "extra_checks_module": "scripts/rule0_repo_checks.py",
     "mutating_release_patterns": [
-      "\\bwork_queue\\.py\\s+complete\\b",
+      "\\bqueue\\.py\\s+complete\\b",
       "\\brelease_cli\\s+(?:validate|publish)\\b"
     ],
     "full_sweep_patterns": [

@@ -35,7 +35,7 @@ git log --oneline origin/main..HEAD
 - Check open PRs for the active branch (`gh pr list --head "$(git rev-parse --abbrev-ref HEAD)" --state open --json number,title,url,isDraft`) and any claimed `in-progress:*` queue issues.
 
 ### 3. Verification & Runtime State
-- Confirm `rule0_guard.py --check --check-diff`, cold diff audit, relevant unit/integration tests, and any triggered CI run passed against the latest `HEAD` (flag stale checks after subsequent edits).
+- Confirm `rule0/guard.py --check --check-diff`, cold diff audit, relevant unit/integration tests, and any triggered CI run passed against the latest `HEAD` (flag stale checks after subsequent edits).
 - Check lingering background tasks, dev servers, simulators, or temporary indices started during the session.
 
 ---

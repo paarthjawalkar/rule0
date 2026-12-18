@@ -1,6 +1,6 @@
 # Evidence-Backed (Two-Stroke) Spec-Driven Development
 
-> Harness-agnostic clean-room specification standard enforced mechanically via `core/spec_guard.py` and audited via `skills/spec-distill-and-audit/SKILL.md`.
+> Harness-agnostic clean-room specification standard enforced mechanically via `rule0/spec.py` and audited via `skills/spec-distill-and-audit/SKILL.md`.
 
 ---
 
@@ -10,8 +10,8 @@ Pure Spec-Driven Development (SDD) assumes you already know the right specificat
 
 **Two-Stroke (Evidence-Backed) SDD** resolves both failure modes:
 
-1. **Stroke 1 — Explore & Measure First:** Prototype spikes, run ablations against real inputs, and log every win, Pareto trade-off, and rejected dead end in the append-only experiment ledger (`core/ledger_core.py`, `standards/EXPERIMENT_LEDGER.md`).
-2. **Stroke 2 — Distill & Lock into Clean-Room `spec/`:** Distill verified physics, fail-closed invariants, UI-agnostic capabilities, typed schemas, stack-independent contracts, and evidence-anchored architectural decisions (including explicit `anti_specs` and `reopen_triggers`) into `spec/`, verified mechanically by `core/spec_guard.py` and audited via a **Cold Clean-Room Rebuild Audit**.
+1. **Stroke 1 — Explore & Measure First:** Prototype spikes, run ablations against real inputs, and log every win, Pareto trade-off, and rejected dead end in the append-only experiment ledger (`rule0/ledger.py`, `standards/EXPERIMENT_LEDGER.md`).
+2. **Stroke 2 — Distill & Lock into Clean-Room `spec/`:** Distill verified physics, fail-closed invariants, UI-agnostic capabilities, typed schemas, stack-independent contracts, and evidence-anchored architectural decisions (including explicit `anti_specs` and `reopen_triggers`) into `spec/`, verified mechanically by `rule0/spec.py` and audited via a **Cold Clean-Room Rebuild Audit**.
 
 Implementation code (`src/`, `frontend/`, `sim/`) may be refactored or regenerated at any time; `spec/` remains the stack-independent, UI-agnostic source of truth.
 
@@ -31,15 +31,15 @@ spec/
 │   └── DEC-*.md                   # Layer 4: Evidence-backed ADRs, reopen_triggers & anti_specs
 ├── contracts/
 │   └── CONTRACT-*.md              # Layer 5: Stack-independent wire, CLI, safety, or protocol contracts
-├── spec_graph.json                # Compiled deterministic machine index (core/spec_guard.py --compile-index)
-└── SPEC_INDEX.md                  # Compiled deterministic human index (core/spec_guard.py --compile-index)
+├── spec_graph.json                # Compiled deterministic machine index (rule0/spec.py --compile-index)
+└── SPEC_INDEX.md                  # Compiled deterministic human index (rule0/spec.py --compile-index)
 ```
 
 ---
 
 ## 3. Layer Contracts & YAML-Subset Frontmatter
 
-`core/spec_guard.py` parses frontmatter using a strict, fail-closed pure-stdlib YAML-subset parser (flat `key: value` pairs, quoted/unquoted scalars, `[a, b]` inline lists, and `- item` block lists; no nested mappings, no tabs, no unclosed fences).
+`rule0/spec.py` parses frontmatter using a strict, fail-closed pure-stdlib YAML-subset parser (flat `key: value` pairs, quoted/unquoted scalars, `[a, b]` inline lists, and `- item` block lists; no nested mappings, no tabs, no unclosed fences).
 
 ### Layer 1 — `spec/architecture/system_graph.json`
 - JSON object containing a non-empty `nodes` list.
@@ -77,21 +77,21 @@ spec/
 
 ### Layer 5 — `spec/contracts/` & Compiled Indexes
 - Contracts (`CONTRACT-*.md` or structured contract specs referenced by `CAP-*.md`) define stack-independent protocol/safety/wire guarantees.
-- `core/spec_guard.py --compile-index` deterministically generates `spec/spec_graph.json` and `spec/SPEC_INDEX.md`.
-- `core/spec_guard.py --check-index-fresh` fails closed if either compiled index is missing or stale.
+- `rule0/spec.py --compile-index` deterministically generates `spec/spec_graph.json` and `spec/SPEC_INDEX.md`.
+- `rule0/spec.py --check-index-fresh` fails closed if either compiled index is missing or stale.
 
 ---
 
 ## 4. Historical Provenance & Coverage Reconstruction
 
-When distilling an existing codebase retroactively into `spec/`, every `CAP-*.md` and `DEC-*.md` records `source_issues` and `source_prs` (positive integers or strings such as `[14, 27]` or `["#14"]`; numeric `#N` and `N` normalize identically). Use `core/spec_guard.py --coverage-report` to audit which historical issues and PRs have been captured in `spec/`.
+When distilling an existing codebase retroactively into `spec/`, every `CAP-*.md` and `DEC-*.md` records `source_issues` and `source_prs` (positive integers or strings such as `[14, 27]` or `["#14"]`; numeric `#N` and `N` normalize identically). Use `rule0/spec.py --coverage-report` to audit which historical issues and PRs have been captured in `spec/`.
 
 ---
 
 ## 5. Cold Clean-Room Rebuild Audit Protocol
 
 Before treating a `spec/` layer as locked:
-1. Run `python3 <devkit>/core/spec_guard.py --repo-root . --check --check-index-fresh` (plus `--ledger-path <path>` when an experiment ledger exists).
+1. Run `python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh` (plus `--ledger-path <path>` when an experiment ledger exists).
 2. Dispatch a **cold subagent** with read access **strictly limited to `spec/`** (never `src/`, `frontend/`, `scripts/`, or prior conversation context).
 3. Ask the cold subagent to design a clean-room implementation and test plan from `spec/` alone, listing every ambiguity, missing invariant, implicit threshold, or UI framework assumption.
 4. Resolve every gap inside `spec/` (never in chat-only prose) and re-compile the index.

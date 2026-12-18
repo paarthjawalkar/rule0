@@ -3,7 +3,7 @@
 Supports:
   - L1 CLI (`--check`, `--check-diff`, `--no-cache`, `--list-swallowers`, `--list-data-swallowers`, `--stamp-diff`)
   - Portable Git hooks (`pre-commit`, `pre-push`) and CI execution
-  - Optional repo-specific check plugins declared via `.agents/devkit.json` (`rule0.extra_checks_module`)
+  - Optional repo-specific check plugins declared via `.agents/rule0.json` (`rule0.extra_checks_module`)
   - Lifecycle hook JSON protocol (`PreInvocation`, `PreToolUse`, `Stop`) with turn-baseline diff
     tracking so read-only turns never false-positive on pre-existing untracked/dirty files.
 """
@@ -29,7 +29,7 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from core.config import DevkitConfig, DevkitConfigError, load_devkit_config
+from rule0.config import ProjectConfig, ConfigError, load_config
 
 _RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
 _ABS_PATH_RE = re.compile(r"(?i)(?:(?<![A-Za-z0-9_])[A-Z]:\\|/Users/|/home/)")  # rule0-ok: rule0 absolute-path detector regex
@@ -269,7 +269,7 @@ def scan_python_file(
     rel_posix: str,
     *,
     in_strict_src: bool,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Scan a single Python source file for Rule 0 AST findings."""
     text = py_path.read_text(encoding="utf-8", errors="replace")
@@ -415,7 +415,7 @@ def scan_python_file(
     }
 
 
-def _guard_cache_key(cfg: DevkitConfig) -> str:
+def _guard_cache_key(cfg: ProjectConfig) -> str:
     h = hashlib.sha256()
     h.update(Path(__file__).read_bytes())
     if cfg.config_path and cfg.config_path.is_file():
@@ -476,10 +476,10 @@ def _load_extra_checks_plugin(repo_root: Path, rel_module_path: str) -> Any:
     try:
         mod_path.relative_to(root)
     except ValueError as exc:
-        raise DevkitConfigError(f"extra_checks_module escapes repo_root: {rel_module_path!r}") from exc
+        raise ConfigError(f"extra_checks_module escapes repo_root: {rel_module_path!r}") from exc
     if not mod_path.is_file():
         raise FileNotFoundError(f"Configured extra_checks_module not found: {mod_path}")
-    spec = importlib.util.spec_from_file_location("_devkit_repo_extra_checks", mod_path)
+    spec = importlib.util.spec_from_file_location("_rule0_repo_extra_checks", mod_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load extra_checks_module from {mod_path}")
     mod = importlib.util.module_from_spec(spec)
@@ -498,12 +498,12 @@ def _is_under_any_dir(fp: Path, repo_root: Path, dir_relpaths: Sequence[str]) ->
 def audit_repo_rule0_invariants(
     repo_root: Path,
     *,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
     use_cache: bool = True,
 ) -> List[str]:
     """Run all configured deterministic Rule 0 structural invariants across ``repo_root``."""
     root = Path(repo_root).resolve()
-    cfg = config if config is not None else load_devkit_config(root)
+    cfg = config if config is not None else load_config(root)
     r0 = cfg.rule0
     skip_dirs = set(r0.skip_dirs)
     violations: List[str] = []
@@ -594,7 +594,7 @@ def audit_repo_rule0_invariants(
             else:
                 extra_findings = audit_fn(root, cfg)
                 violations.extend(str(item) for item in extra_findings)
-        except (OSError, ImportError, DevkitConfigError, ValueError, RuntimeError) as exc:
+        except (OSError, ImportError, ConfigError, ValueError, RuntimeError) as exc:
             violations.append(f"[ExtraChecksFailClosed] Failed running {r0.extra_checks_module}: {exc}")
 
     return violations
@@ -666,10 +666,10 @@ def _collect_diff_added_python_lines(root: Path, base_ref: Optional[str] = None)
     return added_map
 
 
-def compute_code_diff_sha256(root: Path, *, config: Optional[DevkitConfig] = None) -> str:
+def compute_code_diff_sha256(root: Path, *, config: Optional[ProjectConfig] = None) -> str:
     """Hash modified/untracked files under configured ``watch_paths`` (empty string when clean)."""
     resolved = Path(root).resolve()
-    cfg = config if config is not None else load_devkit_config(resolved)
+    cfg = config if config is not None else load_config(resolved)
     existing_watches = [rel for rel in cfg.rule0.watch_paths if (resolved / rel).exists()]
     if not existing_watches:
         return ""
@@ -703,11 +703,11 @@ def audit_diff_rule0_invariants(
     repo_root: Path,
     *,
     base_ref: Optional[str] = None,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
 ) -> List[str]:
     """Audit Python files touched in the active diff (or untracked under ``scan_dirs``)."""
     root = Path(repo_root).resolve()
-    cfg = config if config is not None else load_devkit_config(root)
+    cfg = config if config is not None else load_config(root)
     r0 = cfg.rule0
     added_map = _collect_diff_added_python_lines(root, base_ref=base_ref)
 
@@ -774,7 +774,7 @@ def audit_diff_rule0_invariants(
             diff_fn = getattr(plugin, "audit_diff", None)
             if callable(diff_fn):
                 violations.extend(str(x) for x in diff_fn(root, touched_files, added_map, cfg))
-        except (OSError, ImportError, DevkitConfigError, ValueError, RuntimeError) as exc:
+        except (OSError, ImportError, ConfigError, ValueError, RuntimeError) as exc:
             violations.append(f"[ExtraDiffChecksFailClosed] Failed running {r0.extra_checks_module}: {exc}")
 
     return violations
@@ -784,11 +784,11 @@ def find_unannotated_broad_excepts(
     repo_root: Path,
     target_paths: Sequence[str],
     *,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Return unannotated broad except handlers under ``target_paths``."""
     root = Path(repo_root).resolve()
-    cfg = config if config is not None else load_devkit_config(root)
+    cfg = config if config is not None else load_config(root)
     skip_dirs = set(cfg.rule0.skip_dirs)
     items: List[Dict[str, Any]] = []
     errs: List[str] = []
@@ -812,11 +812,11 @@ def find_silent_data_swallowers(
     repo_root: Path,
     target_paths: Sequence[str],
     *,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Return silent data-corruption exception handlers under ``target_paths``."""
     root = Path(repo_root).resolve()
-    cfg = config if config is not None else load_devkit_config(root)
+    cfg = config if config is not None else load_config(root)
     skip_dirs = set(cfg.rule0.skip_dirs)
     items: List[Dict[str, Any]] = []
     errs: List[str] = []
@@ -1187,10 +1187,10 @@ def classify_release_cmd(
     cmd_worktree: Path,
     fallback_root: Path,
     *,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
 ) -> Tuple[bool, bool, Path]:
     """Classify a shell command into ``(is_mutating_release, force_full_sweep, audit_root)``."""
-    cfg = config if config is not None else load_devkit_config(fallback_root)
+    cfg = config if config is not None else load_config(fallback_root)
     is_mutating = bool(_DEFAULT_MUTATING_RELEASE_CMD_RE.search(cmd_line))
     force_full = False
     for pat in cfg.rule0.mutating_release_patterns:
@@ -1368,11 +1368,11 @@ def handle_hook_payload(
     payload: Mapping[str, Any],
     *,
     repo_root: Optional[Path] = None,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
     """Handle `PreInvocation`, `PreToolUse`, and `Stop` lifecycle hook JSON payloads."""
     root = Path(repo_root).resolve() if repo_root else _resolve_repo_root_from_payload(payload)
-    cfg = config if config is not None else load_devkit_config(root)
+    cfg = config if config is not None else load_config(root)
     event_name = str(payload.get("hookEventName") or "").strip()
     conv_id = str(payload.get("conversationId") or "").strip()
     artifact_dir = payload.get("artifactDirectoryPath")
@@ -1408,7 +1408,7 @@ def handle_hook_payload(
             cmd_line, cmd_worktree, root, config=cfg
         )
         if is_mutating_release:
-            audit_cfg = cfg if audit_root == root else load_devkit_config(audit_root)
+            audit_cfg = cfg if audit_root == root else load_config(audit_root)
             violations = audit_repo_rule0_invariants(
                 audit_root, config=audit_cfg, use_cache=not force_full_sweep
             )
@@ -1496,14 +1496,14 @@ def handle_hook_payload(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     if argv is None and sys.version_info < (3, 12):
         hook_py = Path(__file__).resolve().with_name("hook_python.py")
-        spec = importlib.util.spec_from_file_location("devkit_hook_python", hook_py)
+        spec = importlib.util.spec_from_file_location("rule0_hook_python", hook_py)
         if spec is None or spec.loader is None:
             raise ImportError(f"Unable to load {hook_py}")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         mod.ensure_hook_python_312(__file__)
 
-    parser = argparse.ArgumentParser(description="agent-devkit Rule 0 AST/Diff Guard & Lifecycle Hook")
+    parser = argparse.ArgumentParser(description="rule0 AST/Diff Guard & Lifecycle Hook")
     parser.add_argument("--check", action="store_true", help="Run structural Rule 0 checks (non-zero on violations)")
     parser.add_argument("--check-diff", action="store_true", help="Run diff-level Rule 0 AST guard")
     parser.add_argument("--base-ref", type=str, default=None, help="Explicit git base ref for --check-diff")
@@ -1514,7 +1514,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output for --list-* commands")
     parser.add_argument("--fail-on-swallowers", action="store_true", help="Exit non-zero if --list-* finds items")
     parser.add_argument("--repo-root", type=str, default=None, help="Target repository root")
-    parser.add_argument("--config", type=str, default=None, help="Explicit path to devkit.json")
+    parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json")
     parser.add_argument("--artifact-dir", type=str, default=None, help="Artifact directory for stamp files")
     args = parser.parse_args(argv)
 
@@ -1535,7 +1535,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         payload = json.loads(raw_stdin)
         explicit_root = Path(args.repo_root).resolve() if args.repo_root else None
         explicit_cfg = (
-            load_devkit_config(
+            load_config(
                 explicit_root or _resolve_repo_root_from_payload(payload),
                 config_path=Path(args.config) if args.config else None,
             )
@@ -1547,7 +1547,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     root = Path(args.repo_root).resolve() if args.repo_root else Path.cwd().resolve()
-    cfg = load_devkit_config(root, config_path=Path(args.config) if args.config else None)
+    cfg = load_config(root, config_path=Path(args.config) if args.config else None)
     exit_code = 0
 
     if args.check:

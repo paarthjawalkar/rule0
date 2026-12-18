@@ -24,8 +24,8 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from core.config import DevkitConfig, load_devkit_config
-from core.hook_python import candidate_python_paths
+from rule0.config import ProjectConfig, load_config
+from rule0.hook_python import candidate_python_paths
 
 
 def _norm_path(p: str | Path) -> str:
@@ -254,14 +254,14 @@ def _parse_worktrees(primary_repo: Path) -> List[Dict[str, str]]:
 def collect_audit(
     primary_repo: Path,
     *,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
     orphan_roots: Sequence[Path] = (),
     active_ws: Optional[Set[str]] = None,
     pinned_ws: Optional[Set[str]] = None,
     protected_names: Optional[Set[str]] = None,
     merge_target: str = "origin/main",
 ) -> Dict[str, Any]:
-    cfg = config if config is not None else load_devkit_config(primary_repo)
+    cfg = config if config is not None else load_config(primary_repo)
     wcfg = cfg.worktree
     act = active_ws or set()
     pin = pinned_ws or set()
@@ -359,12 +359,12 @@ def apply_cleanup(
     primary_repo: Path,
     audit: Dict[str, Any],
     *,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
     skip_worktrees: bool = False,
     skip_orphans: bool = False,
     run_gc: bool = True,
 ) -> Dict[str, Any]:
-    cfg = config if config is not None else load_devkit_config(primary_repo)
+    cfg = config if config is not None else load_config(primary_repo)
     wcfg = cfg.worktree
     protected_branches = set(wcfg.protected_branches) | set(audit.get("protected_names", ()))
     removed_worktrees: List[str] = []
@@ -478,7 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not (primary_repo / ".git").exists():
         print(f"ERROR: Primary repo not found at {primary_repo}", file=sys.stderr)
         return 2
-    cfg = load_devkit_config(primary_repo, config_path=args.config)
+    cfg = load_config(primary_repo, config_path=args.config)
 
     if not args.no_fetch:
         fetch_proc = _run(["git", "-C", str(primary_repo), "fetch", "origin", "--quiet"], timeout=30.0)

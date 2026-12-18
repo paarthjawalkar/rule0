@@ -1,4 +1,4 @@
-"""Unit tests for core.session_bootstrap worktree status & sync behavior."""
+"""Unit tests for rule0.bootstrap worktree status & sync behavior."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from core.session_bootstrap import bootstrap_worktree_session
+from rule0.bootstrap import bootstrap_worktree_session
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -23,7 +23,7 @@ class TestSessionBootstrap(unittest.TestCase):
             _git(root, "config", "user.email", "t@e.com")
             _git(root, "config", "user.name", "T")
             (root / ".agents").mkdir()
-            (root / ".agents" / "devkit.json").write_text(
+            (root / ".agents" / "rule0.json").write_text(
                 json.dumps(
                     {
                         "schema_version": "1.0",

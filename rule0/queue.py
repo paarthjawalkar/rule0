@@ -1,7 +1,7 @@
 """Config-driven, harness-agnostic GitHub Issues Work Queue & Worktrain CLI (pure stdlib).
 
 Coordinates local workstations and stateless remote sandboxes (Devin, Antigravity Cloud,
-Codex Cloud, CI workers) via GitHub Issues, PRs, and `.agents/devkit.json`:
+Codex Cloud, CI workers) via GitHub Issues, PRs, and `.agents/rule0.json`:
   - Canonical workflow/queue labels + per-repo `area:*` path-glob inference
   - Target-file overlap locking with fail-closed `area:*` fallback
   - `flag-context` / `handoff` Draft PR remote-to-local escalation
@@ -32,7 +32,7 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from core.config import DevkitConfig, load_devkit_config
+from rule0.config import ProjectConfig, load_config
 
 logger = logging.getLogger(__name__)
 GITHUB_API_BASE = "https://api.github.com"
@@ -152,7 +152,7 @@ def default_github_request(
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "agent-devkit-work-queue/0.2",
+        "User-Agent": "rule0-queue/0.3",
     }
     if clean_token:
         headers["Authorization"] = f"Bearer {clean_token}"
@@ -209,10 +209,10 @@ def _split_repo(repo: str) -> Tuple[str, str]:
     return owner, name
 
 
-def _resolve_repo_slug(repo: Optional[str], cfg: DevkitConfig) -> str:
+def _resolve_repo_slug(repo: Optional[str], cfg: ProjectConfig) -> str:
     slug = (repo or "").strip() or cfg.github_repo.strip()
     if not slug:
-        raise WorkQueueError("No GitHub repository configured; pass --repo owner/name or set github_repo in devkit.json.")
+        raise WorkQueueError("No GitHub repository configured; pass --repo owner/name or set github_repo in rule0.json.")
     _split_repo(slug)
     return slug
 
@@ -234,7 +234,7 @@ def _extract_label_names(issue: Mapping[str, Any]) -> List[str]:
     return sorted(set(out))
 
 
-def normalize_area_labels(areas: Sequence[str], cfg: DevkitConfig) -> List[str]:
+def normalize_area_labels(areas: Sequence[str], cfg: ProjectConfig) -> List[str]:
     known = set(cfg.queue.area_labels.keys())
     out: List[str] = []
     for raw in areas:
@@ -249,7 +249,7 @@ def normalize_area_labels(areas: Sequence[str], cfg: DevkitConfig) -> List[str]:
     return out
 
 
-def infer_area_labels_from_paths(paths: Sequence[str], cfg: DevkitConfig) -> List[str]:
+def infer_area_labels_from_paths(paths: Sequence[str], cfg: ProjectConfig) -> List[str]:
     seam_set = {_normalize_rel_path(s) for s in cfg.queue.seam_files}
     matched: List[str] = []
     for raw in paths:
@@ -295,7 +295,7 @@ def extract_issue_target_files(body: str) -> List[str]:
     return found
 
 
-def _is_lockable_target(path: str, cfg: DevkitConfig) -> bool:
+def _is_lockable_target(path: str, cfg: ProjectConfig) -> bool:
     norm = _normalize_rel_path(path)
     if not norm:
         return False
@@ -339,7 +339,7 @@ def targets_overlap(a: str, b: str) -> bool:
 def detect_active_conflicts(
     candidate: Mapping[str, Any],
     open_issues: Sequence[Mapping[str, Any]],
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
 ) -> List[Dict[str, Any]]:
     """Detect target-file overlap (or fail-closed `area:*` collision when target files are absent)."""
     cand_num = int(candidate["number"])
@@ -385,7 +385,7 @@ def _paginate_open_issues(repo: str, token: str, requester: GitHubRequester) -> 
 
 def ensure_labels(
     repo: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     token: str,
     requester: GitHubRequester = default_github_request,
 ) -> Dict[str, Any]:
@@ -404,7 +404,7 @@ def ensure_labels(
 
 def list_queue(
     repo: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     token: str,
     *,
     area_filter: Optional[str] = None,
@@ -457,20 +457,20 @@ def list_queue(
     }
 
 
-def _build_remote_escalation_footer(cfg: DevkitConfig) -> str:
+def _build_remote_escalation_footer(cfg: ProjectConfig) -> str:
     choices = "|".join(cfg.queue.needed_context_choices)
     return (
         "\n---\n"
         "### Remote Sandbox Execution Contract\n"
         f"- Work on a feature branch off `origin/{cfg.queue.integration_branch}` (or `origin/main`); never push directly to `main`.\n"
-        "- Follow `standards/RULE0.md` (Pre-Edit Fail-Closed & Deletions Contract, zero shims, `rule0_guard.py --check --check-diff`).\n"
+        "- Follow `standards/RULE0.md` (Pre-Edit Fail-Closed & Deletions Contract, zero shims, `rule0/guard.py --check --check-diff`).\n"
         f"- If missing local context (`{choices}`), **STOP** and open a Draft PR via `flag-context --needed <{choices}> --create-draft-pr`.\n"
     )
 
 
 def create_issue(
     repo: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     token: str,
     *,
     title: str,
@@ -496,7 +496,7 @@ def create_issue(
 
 def claim_issue(
     repo: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     token: str,
     *,
     issue_number: int,
@@ -606,7 +606,7 @@ def resolve_issues(
 
 def flag_context(
     repo: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     token: str,
     *,
     issue_number: int,
@@ -652,7 +652,7 @@ def flag_context(
 
 def complete_issue(
     repo: str,
-    cfg: DevkitConfig,
+    cfg: ProjectConfig,
     token: str,
     *,
     issue_number: int,
@@ -781,10 +781,10 @@ def probe_host_resources() -> Dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="agent-devkit GitHub Issues Work Queue & Worktrain CLI")
-    parser.add_argument("--repo", default=None, help="GitHub repository slug (owner/name); overrides devkit.json")
-    parser.add_argument("--repo-dir", default=".", help="Local repository root containing .agents/devkit.json")
-    parser.add_argument("--config", default=None, help="Explicit path to devkit.json")
+    parser = argparse.ArgumentParser(description="rule0 GitHub Issues Work Queue & Worktrain CLI")
+    parser.add_argument("--repo", default=None, help="GitHub repository slug (owner/name); overrides rule0.json")
+    parser.add_argument("--repo-dir", default=".", help="Local repository root containing .agents/rule0.json")
+    parser.add_argument("--config", default=None, help="Explicit path to rule0.json")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("ensure-labels")
@@ -861,7 +861,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         repo_dir = Path(args.repo_dir).resolve()
-        cfg = load_devkit_config(repo_dir, config_path=Path(args.config) if args.config else None)
+        cfg = load_config(repo_dir, config_path=Path(args.config) if args.config else None)
         slug = _resolve_repo_slug(args.repo, cfg)
         tok = resolve_github_token()
 

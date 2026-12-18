@@ -1,12 +1,12 @@
 {
   "schema_version": "1.0",
-  "repo_name": "agent-devkit",
-  "github_repo": "",
+  "repo_name": "rule0",
+  "github_repo": "rwalsh849/rule0",
   "venv_candidates": [".venv"],
   "rule0": {
-    "scan_dirs": ["core", "examples"],
-    "strict_src_dirs": ["core"],
-    "watch_paths": ["core", "standards", "skills", "enforcement", "adapters", "AGENTS.md", ".agents"],
+    "scan_dirs": ["rule0", "examples"],
+    "strict_src_dirs": ["rule0"],
+    "watch_paths": ["rule0", "standards", "skills", "enforcement", "adapters", "AGENTS.md", ".agents"],
     "skip_dirs": [".git", "__pycache__", ".venv", ".pytest_cache"],
     "agents_md_max_bytes": 24000,
     "check_broad_except": true,
@@ -26,6 +26,6 @@
     ]
   },
   "ledger": {
-    "provenance_watch_paths": ["core"]
+    "provenance_watch_paths": ["rule0"]
   }
 }

@@ -1,8 +1,8 @@
 {
-  "name": "agent-devkit",
-  "displayName": "Agent DevKit",
-  "version": "0.2.1",
-  "description": "Shared Rule 0 AST/diff enforcement, session shutdown checks, worktree teardown, PR integration trains, and SDLC swarm orchestration.",
+  "name": "rule0",
+  "displayName": "Rule 0",
+  "version": "0.3.0",
+  "description": "Shared Rule 0 AST/diff enforcement, Evidence-Backed SDD spec guard, session shutdown checks, worktree teardown, PR integration trains, and SDLC swarm orchestration.",
   "suggestedPrompts": [
     "Run a Session Shutdown Check (ssc) on this workspace",
     "Run a Looking-for-Trouble audit across the repository",

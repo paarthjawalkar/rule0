@@ -16,7 +16,7 @@ import sys
 from typing import List, Optional, Sequence
 
 MIN_HOOK_PYTHON = (3, 12)
-_REEXEC_ENV_FLAG = "_DEVKIT_HOOK_REEXEC"
+_REEXEC_ENV_FLAG = "_RULE0_HOOK_REEXEC"
 _DEFAULT_VENV_CANDIDATES = (".venv", ".local_env/venv", "backend/.venv")
 
 
@@ -42,7 +42,7 @@ def _resolve_primary_repo_for_hook(repo_root: Path) -> Optional[Path]:
 
 
 def _load_configured_venvs(repo_root: Path) -> List[str]:
-    for rel in (".agents/devkit.json", ".devkit.json"):
+    for rel in (".agents/rule0.json", ".rule0.json"):
         cfg_path = repo_root / rel
         if not cfg_path.is_file():
             continue
@@ -126,7 +126,7 @@ def ensure_hook_python_312(
                 os.execv(str(cand), [str(cand), *sys.argv])
 
     sys.stderr.write(
-        "ERROR: agent-devkit hooks require Python >= 3.12 "
+        "ERROR: rule0 hooks require Python >= 3.12 "
         f"(checked repo root {resolved_root}); "
         f"current interpreter is {sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]} "
         f"({sys.executable}).\n"

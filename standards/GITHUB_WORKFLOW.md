@@ -13,7 +13,7 @@
 
 ## 2. Canonical Queue & Workflow Labels
 
-Repositories share one workflow vocabulary while defining their own subsystem `area:*` map in `.agents/devkit.json`:
+Repositories share one workflow vocabulary while defining their own subsystem `area:*` map in `.agents/rule0.json`:
 
 | Label | Meaning |
 | :--- | :--- |

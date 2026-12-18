@@ -1,4 +1,4 @@
-"""Dual-profile unit tests for core.rule0_guard (Profile A single-package & Profile B monorepo)."""
+"""Dual-profile unit tests for rule0.guard (Profile A single-package & Profile B monorepo)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from core.rule0_guard import (
+from rule0.guard import (
     audit_diff_rule0_invariants,
     audit_repo_rule0_invariants,
     check_pr_integration_command_guard,
@@ -35,7 +35,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             (root / ".agents").mkdir()
             (root / "src").mkdir()
             (root / "scripts").mkdir()
-            (root / ".agents" / "devkit.json").write_text(
+            (root / ".agents" / "rule0.json").write_text(
                 json.dumps(
                     {
                         "schema_version": "1.0",
@@ -114,7 +114,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             root = Path(td)
             (root / ".agents").mkdir()
             (root / "src").mkdir()
-            (root / ".agents" / "devkit.json").write_text(
+            (root / ".agents" / "rule0.json").write_text(
                 json.dumps({"schema_version": "1.0", "rule0": {"extra_checks_module": "scripts/missing.py"}}),
                 encoding="utf-8",
             )
@@ -127,7 +127,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             _init_git_repo(root)
             (root / ".agents").mkdir()
             (root / "backend" / "app").mkdir(parents=True)
-            (root / ".agents" / "devkit.json").write_text(
+            (root / ".agents" / "rule0.json").write_text(
                 json.dumps(
                     {
                         "schema_version": "1.0",
@@ -170,7 +170,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             (root / ".agents").mkdir()
             (root / "src").mkdir()
             (root / "sim" / "env_cache").mkdir(parents=True)
-            (root / ".agents" / "devkit.json").write_text(
+            (root / ".agents" / "rule0.json").write_text(
                 json.dumps(
                     {
                         "schema_version": "1.0",

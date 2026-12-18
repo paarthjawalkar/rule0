@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Configure the current Git repository to use agent-devkit's portable pre-commit / pre-push hooks.
+# Configure the current Git repository to use rule0's portable pre-commit / pre-push hooks.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"

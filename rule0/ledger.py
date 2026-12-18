@@ -78,7 +78,7 @@ def compute_canonical_json_sha256(payload: Any) -> str:
 def collect_git_provenance(
     repo_root: Path,
     *,
-    watch_paths: Sequence[str] = ("src", "scripts", "backend", "core"),
+    watch_paths: Sequence[str] = ("src", "scripts", "backend", "rule0"),
 ) -> Dict[str, Any]:
     """Capture Git commit SHA, branch name, dirty state, and watched-path diff SHA-256."""
     root = Path(repo_root).resolve()
@@ -501,7 +501,7 @@ def sync_records_to_mlflow(
     *,
     tracking_uri: str,
     experiment_name: str,
-    tag_prefix: str = "devkit",
+    tag_prefix: str = "rule0",
 ) -> Dict[str, Any]:
     """Idempotently mirror ledger records into local SQLite MLflow if `mlflow` is installed."""
     os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
@@ -549,7 +549,7 @@ def sync_records_to_mlflow(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="agent-devkit Experiment Ledger & Checkpoint Vault CLI")
+    parser = argparse.ArgumentParser(description="rule0 Experiment Ledger & Checkpoint Vault CLI")
     parser.add_argument("--ledger", required=True, type=str, help="Path to JSONL experiment ledger")
     parser.add_argument("--verify", action="store_true", help="Verify JSONL syntax, finite floats, and unique run_ids")
     parser.add_argument("--list", action="store_true", help="List run summaries")

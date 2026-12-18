@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agent-devkit"
-version = "0.2.1"
-description = "Harness-agnostic agentic development standards, skills, mechanical Rule 0 enforcement, and experiment ledger core."
+name = "rule0"
+version = "0.3.0"
+description = "Harness-agnostic Rule 0 AST/diff enforcement, Evidence-Backed SDD spec guard, experiment ledger, and SDLC tooling."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
@@ -15,15 +15,15 @@ dependencies = []
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-devkit-rule0 = "core.rule0_guard:main"
-devkit-spec-guard = "core.spec_guard:main"
-devkit-ledger = "core.ledger_core:main"
-devkit-queue = "core.work_queue:main"
-devkit-train-sweep = "core.train_sweep:main"
-devkit-worktree-clean = "core.worktree_cleanup:main"
+rule0-guard = "rule0.guard:main"
+rule0-spec = "rule0.spec:main"
+rule0-ledger = "rule0.ledger:main"
+rule0-queue = "rule0.queue:main"
+rule0-train = "rule0.train:main"
+rule0-worktree = "rule0.worktree:main"
 
 [tool.setuptools.packages.find]
-include = ["core*"]
+include = ["rule0*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

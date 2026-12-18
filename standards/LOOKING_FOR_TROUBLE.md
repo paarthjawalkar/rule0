@@ -7,7 +7,7 @@
 ## 1. Core Audit Philosophy
 
 1. **Historical Bug Memory First:** Inspect open and closed GitHub issues plus recent change logs/experiment ledgers before probing, so regressions and sibling bugs across parallel modules are caught automatically.
-2. **Deterministic Sweep First, Cold Deep Audit Second:** Run deterministic AST/swallower checks (`core/rule0_guard.py --check --no-cache`, `--list-swallowers`, `--list-data-swallowers`) first, then run a zero-backstory cold-context review across target subsystems.
+2. **Deterministic Sweep First, Cold Deep Audit Second:** Run deterministic AST/swallower checks (`rule0/guard.py --check --no-cache`, `--list-swallowers`, `--list-data-swallowers`) first, then run a zero-backstory cold-context review across target subsystems.
 3. **Zero Blind Duplicates or Unanchored Claims:** Reconcile the audited commit/release SHA against `origin/main` (and `origin/integrate/train` when active), deduplicate against open/closed issues, and anchor every confirmed defect to an exact `file:line`, upstream trigger, and concrete impact.
 
 ---

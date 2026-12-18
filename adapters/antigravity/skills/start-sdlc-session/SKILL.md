@@ -22,7 +22,7 @@ If running inside a stateless remote sandbox without local multi-worktree `/swar
 
 ## Boot Sequence
 
-1. **Step 0 — Pre-Flight Diagnostics:** Read `.agents/devkit.json`, run `git fetch origin --prune`, verify `origin/integrate/train` exists (creating/pushing from `origin/main` if absent), check drift vs. `origin/main`, and inspect open PRs + claimable queue lanes.
+1. **Step 0 — Pre-Flight Diagnostics:** Read `.agents/rule0.json`, run `git fetch origin --prune`, verify `origin/integrate/train` exists (creating/pushing from `origin/main` if absent), check drift vs. `origin/main`, and inspect open PRs + claimable queue lanes.
 2. **Step 1 — Title & Overview:** Load `swarm_pane` and call `swarm(action="title", title="<repo_name> SDLC Rolling Train")`.
 3. **Step 2 — Spawn Roster (Check `swarm(action="status")` First):**
    - `decision` (`workspace: "inherit"`): Read-only triage of `needs-decision` / `needs-design-and-approval`, single decision card at a time to `@coordinator`, label updates after approval, micro-`ssc` harvest.

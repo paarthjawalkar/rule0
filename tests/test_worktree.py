@@ -1,4 +1,4 @@
-"""Unit tests for core.worktree_cleanup fail-closed audit, symlink safety, and teardown."""
+"""Unit tests for rule0.worktree fail-closed audit, symlink safety, and teardown."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from core.worktree_cleanup import apply_cleanup, collect_audit, safe_remove_tree
+from rule0.worktree import apply_cleanup, collect_audit, safe_remove_tree
 
 
 def _git(cwd: Path, *args: str) -> None:

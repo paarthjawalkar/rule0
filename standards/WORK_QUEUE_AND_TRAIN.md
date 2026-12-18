@@ -8,7 +8,7 @@
 
 1. **Declare `## Target Files` on Every Queue Issue:** Workers touching disjoint non-seam source files inside the same subsystem may run concurrently when **both** issues declare `## Target Files`.
 2. **Fail-Closed Subsystem Fallback:** If either issue lacks declared target files, claiming fails closed to strict `area:*` mutex locking across active `in-progress:*` and `pr-open:*` work.
-3. **Append-Only Seam Files:** Cross-cutting files listed in `.agents/devkit.json` (`queue.seam_files`) do not block cross-area parallelism on their own and are reconciled cleanly during integration.
+3. **Append-Only Seam Files:** Cross-cutting files listed in `.agents/rule0.json` (`queue.seam_files`) do not block cross-area parallelism on their own and are reconciled cleanly during integration.
 
 ---
 
@@ -17,7 +17,7 @@
 When executing inside a stateless remote sandbox that lacks local datasets, GPUs, simulators, or cloud credentials:
 
 - **STOP immediately** — never fabricate data, weaken assertions, or sign off on toy fixtures when full-corpus/hardware validation is required.
-- Run all available unit/static gates (including `core/rule0_guard.py --check --check-diff`), commit & push the WIP branch, open a **Draft PR**, label the issue `needs-local-context`, and provide an exact local validation plan (cohorts, commands, acceptance criteria).
+- Run all available unit/static gates (including `rule0/guard.py --check --check-diff`), commit & push the WIP branch, open a **Draft PR**, label the issue `needs-local-context`, and provide an exact local validation plan (cohorts, commands, acceptance criteria).
 
 ---
 

@@ -1,4 +1,4 @@
-# Agent DevKit — Universal & Antigravity Operational Rules
+# Rule 0 — Universal & Antigravity Operational Rules
 
 1. **Rule 0 (Zero Hacks, Fail-Closed Defaults, Zero Shims):** Follow [`standards/RULE0.md`](../../../standards/RULE0.md). State the two-line Pre-Edit Contract (fail-closed error + exact deletions) before coding; never invent silent `="auto"` downgrades or leave backwards-compatibility shims; classify diff audit findings cleanly as `FIX_NOW`, `LOG_ISSUE`, or `ASK_USER` (`"do the workaround"` verbal gate).
 2. **Hard Model Policy (Gemini-Only):** NEVER select, spawn, or switch yourself, a coordinator, a swarm worker, or any subagent to any Claude (`claude-*` / Anthropic) model under any circumstances — including low quota or rate limits. Stay strictly on Gemini models and pause to inform the user if Gemini quota runs low.

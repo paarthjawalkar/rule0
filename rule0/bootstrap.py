@@ -3,7 +3,7 @@
 Runs once at the start of a session in a Git worktree:
   1. Safely aligns a clean, freshly created linked worktree (and optionally a clean primary `main`
      checkout with zero unique `+` commits) onto `origin/main` without losing local work.
-  2. Reads optional `.env.local` keys declared in `.agents/devkit.json` (`worktree.env_summary_keys`).
+  2. Reads optional `.env.local` keys declared in `.agents/rule0.json` (`worktree.env_summary_keys`).
   3. Emits a concise JSON payload containing `injectSteps` (compatible with Antigravity `SessionStart`)
      plus a plain `summary` string for other harnesses or CLI inspection.
 """
@@ -23,8 +23,8 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from core.config import DevkitConfig, load_devkit_config
-from core.worktree_cleanup import resolve_primary_repo_root
+from rule0.config import ProjectConfig, load_config
+from rule0.worktree import resolve_primary_repo_root
 
 
 def _run_git(cwd: Path, args: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
@@ -130,14 +130,14 @@ def bootstrap_worktree_session(
     payload: Mapping[str, Any],
     *,
     main_repo: Optional[Path] = None,
-    config: Optional[DevkitConfig] = None,
+    config: Optional[ProjectConfig] = None,
     fetch: bool = True,
 ) -> Dict[str, Any]:
     """Run fail-safe session bootstrap and return `{injectSteps: [...], summary: ...}`."""
     wt_dir = _resolve_workspace_dir(payload)
     if not (wt_dir / ".git").exists():
         return {}
-    cfg = config if config is not None else load_devkit_config(wt_dir)
+    cfg = config if config is not None else load_config(wt_dir)
     wcfg = cfg.worktree
     eff_main = main_repo if main_repo is not None else resolve_primary_repo_root(wt_dir)
     env_file = wt_dir / ".env.local"
@@ -177,7 +177,7 @@ def bootstrap_worktree_session(
 def main() -> int:
     if sys.version_info < (3, 12):
         hook_py = Path(__file__).resolve().with_name("hook_python.py")
-        spec = importlib.util.spec_from_file_location("devkit_hook_python", hook_py)
+        spec = importlib.util.spec_from_file_location("rule0_hook_python", hook_py)
         if spec is None or spec.loader is None:
             raise ImportError(f"Unable to load {hook_py}")
         mod = importlib.util.module_from_spec(spec)
