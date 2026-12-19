@@ -19,7 +19,7 @@ Execute the Spec-Driven Iterative Development (SDID) two-stroke methodology defi
 
 ## Step 2 — Distill into the 5-Layer Clean-Room `spec/` (Stroke 2)
 
-1. **Architecture (`spec/architecture/system_graph.json`):** Register nodes (`id`, `name`, `tier`, `purpose`, `depends_on`, `forbidden_deps`, `capabilities`, and optional `module_globs`) as an acyclic dependency DAG. Enforce architectural boundaries both on the graph and on real Python AST imports (`--check-graph-imports` / `spec.enforce_graph_imports: true`).
+1. **Architecture (`spec/architecture/system_graph.json`):** Register nodes (`id`, `name`, `tier`, `purpose`, `depends_on`, `forbidden_deps`, `capabilities`, and optional `module_globs`) as an acyclic dependency DAG. Enforce architectural boundaries both on the graph and on real Python AST imports (`--check-graph-imports` / `spec.enforce_graph_imports: true`), and prevent unmapped modules with `--check-module-coverage` (optionally `--disallow-ambiguous-ownership`) / `spec.enforce_module_coverage: true` and `spec.require_spec_touch_on_new_module: true`.
 2. **Schemas (`spec/schemas/*.schema.json`):** Define strict JSON Schemas (`title`, `type`, `properties`) for all cross-node payloads.
 3. **Capabilities (`spec/capabilities/CAP-*.md`):**
    - Separate physics, fail-closed invariants, and **Abstract Operator Affordances** from any concrete UI framework (React, DOM, CLI flags, Godot nodes).
@@ -41,11 +41,11 @@ Run `rule0/spec.py` against the repository root:
 ```bash
 python3 <rule0>/rule0/spec.py --repo-root . --check --verify-ledger
 python3 <rule0>/rule0/spec.py --repo-root . --compile-index --verify-ledger
-python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger --check-graph-imports
+python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger --check-graph-imports --check-module-coverage
 python3 <rule0>/rule0/spec.py --repo-root . --coverage-report --json
 ```
 
-*(Configure `spec.spec_dir`, `spec.ledger_paths` — exact paths or globs — and `spec.enforce_graph_imports` in `.agents/rule0.json`, or pass repeatable `--ledger-path` flags directly; omit `--verify-ledger` only if the repository has no experiment ledger yet.)* Fix all validation errors fail-closed before proceeding.
+*(Configure `spec.spec_dir`, `spec.ledger_paths` — exact paths or globs — `spec.enforce_graph_imports`, `spec.enforce_module_coverage`, `spec.enforce_unique_module_ownership`, `spec.module_coverage_ignore_globs`, and `spec.require_spec_touch_on_new_module` in `.agents/rule0.json`, or pass repeatable `--ledger-path` flags directly; omit `--verify-ledger` only if the repository has no experiment ledger yet and omit `--check-module-coverage` only if brownfield nodes have not yet finished `module_globs` registration.)* Fix all validation errors fail-closed before proceeding.
 
 ---
 

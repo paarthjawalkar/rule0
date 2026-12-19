@@ -172,6 +172,53 @@ class TestConfig(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(root, require_config=True)
 
+    def test_sdid_drift_prevention_spec_config_defaults_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.parent.mkdir(parents=True)
+
+            # Brownfield-safe defaults when omitted
+            cfg_path.write_text(json.dumps({"schema_version": "1.0", "spec": {}}), encoding="utf-8")
+            default_cfg = load_config(root, require_config=True)
+            self.assertFalse(default_cfg.spec.enforce_module_coverage)
+            self.assertFalse(default_cfg.spec.enforce_unique_module_ownership)
+            self.assertEqual(default_cfg.spec.module_coverage_ignore_globs, ("**/__init__.py",))
+            self.assertFalse(default_cfg.spec.require_spec_touch_on_new_module)
+
+            # Explicit values including empty ignore list
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "spec": {
+                            "enforce_module_coverage": True,
+                            "enforce_unique_module_ownership": True,
+                            "module_coverage_ignore_globs": [],
+                            "require_spec_touch_on_new_module": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            explicit_cfg = load_config(root, require_config=True)
+            self.assertTrue(explicit_cfg.spec.enforce_module_coverage)
+            self.assertTrue(explicit_cfg.spec.enforce_unique_module_ownership)
+            self.assertEqual(explicit_cfg.spec.module_coverage_ignore_globs, ())
+            self.assertTrue(explicit_cfg.spec.require_spec_touch_on_new_module)
+
+            # Fail-closed validation on bad types
+            for bad_spec in (
+                {"enforce_module_coverage": "yes"},
+                {"enforce_unique_module_ownership": 1},
+                {"module_coverage_ignore_globs": "not-a-list"},
+                {"module_coverage_ignore_globs": ["", "src/__init__.py"]},
+                {"require_spec_touch_on_new_module": "true"},
+            ):
+                cfg_path.write_text(json.dumps({"schema_version": "1.0", "spec": bad_spec}), encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    load_config(root, require_config=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,17 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.6.0 — Mechanical SDID Drift Prevention & Getting Started Entry Point
+
+- **Unmapped Module Coverage Gate (`rule0/spec.py`, `rule0/config.py`, `rule0/guard.py`):**
+  - Added `--check-module-coverage`, `--disallow-ambiguous-ownership`, `audit_spec_module_coverage()`, public `match_module_glob()` with zero-or-more `**/` segment matching, and `.agents/rule0.json` keys `spec.enforce_module_coverage` (default `false`), `spec.enforce_unique_module_ownership` (default `false`), and `spec.module_coverage_ignore_globs` (default `["**/__init__.py"]`).
+- **New-Module SDID Diff Gate (`rule0/guard.py`, `rule0/config.py`):**
+  - Added opt-in `spec.require_spec_touch_on_new_module` (default `false`) failing closed (`[Diff SpecDrift]`) in `--check-diff` whenever a newly added `strict_src_dirs` module lacks updates to `<spec_dir>/architecture/system_graph.json` AND at least one of `capabilities/`, `contracts/`, `decisions/`, or `schemas/`.
+- **Audit & Session Shutdown Checklists (`skills/rule0-diff-audit/SKILL.md`, `skills/session-shutdown-check/SKILL.md`, `standards/SDID.md`):**
+  - Added SDID spec-drift cold-diff audit check and `ssc` `spec.py --check --check-index-fresh --check-graph-imports --check-module-coverage` verification.
+- **Onboarding Entry Point (`README.md`, `AGENTS.md`):**
+  - Added Getting Started (Humans & AI Agents) guide and consumer-agent redirect (#3).
+
 ## 0.5.1 — Plugin Cache Isolation, `use_cache` Forwarding & Warm-Run Cache Efficiency
 
 - **Collision-Free Plugin Cache Helper (`rule0/guard.py`, `HARNESS_INTEGRATION.md`):**
