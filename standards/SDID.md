@@ -65,7 +65,7 @@ spec/
 ### Layer 4 — `spec/decisions/DEC-*.md`
 - **Required frontmatter:**
   - `id` (must match filename stem), `title`
-  - `status` in `("accepted", "provisional_pending_field_test", "superseded", "rejected")`
+  - `status` in `("accepted", "provisional_pending_field_test", "pending_decision", "superseded", "rejected")`
   - `evidence_refs` (non-empty list of evidence references). Supports typed prefixes so ML/experimental and pure architecture/security ADRs coexist cleanly under `--verify-ledger` / `--ledger-path`:
     - `run:<run_id>` (or unprefixed `<run_id>`): verified against all configured/supplied JSONL ledgers (supports repeatable `--ledger-path` and glob patterns via `spec.ledger_paths` in `.agents/rule0.json`). An `accepted` decision cannot cite *only* `rejected_dead_end` ledger runs.
     - `pr:<N>`, `issue:<N>`: positive integer or `owner/repo#N`.
@@ -75,6 +75,16 @@ spec/
   - `anti_specs` (list of explicitly rejected approaches/parameters that must NOT be rebuilt)
   - `capabilities` (list of `CAP-*` IDs, symmetric with `CAP.decisions`)
   - `source_issues`, `source_prs` (lists of issue/PR numbers/IDs)
+- **Pending decisions & open questions (fail-closed anti-bloat fields):**
+  - Use `status: pending_decision` for an entire unresolved ADR, or add optional `open_questions` (list of flat mapping entries) on any `DEC-*.md` (e.g., an `accepted` ADR carrying 1–2 unresolved `ASK_USER` choices).
+  - Every `pending_decision` ADR and every `open_questions` entry MUST declare:
+    - `default_in_code` (non-empty string): exact fail-closed default currently running, keeping clean-room rebuilds unambiguous while unresolved.
+    - `blocking_for`: one of `"none"`, `"field_flight"`, or `"release"`.
+    - `options` (non-empty list of strings): candidate choices.
+    - Optional `tracking_issue`: positive integer, `owner/repo#N`, or `http(s)` URL linking to the corresponding `needs-decision` GitHub Issue.
+  - Each `open_questions` entry also requires `question` (non-empty string) and supports an optional unique `id` (defaults to `<DEC-ID>-OQ<N>`).
+  - **Division of labor:** `spec/decisions/DEC-*.md` is the git-versioned source of truth for technical/architectural pending decisions, active fail-closed defaults, options, and resolution triggers. GitHub Issues (`needs-decision`) serve as the action queue / inbox / stakeholder discussion linking back to the `DEC-*` ID.
+  - Compiled into the `## Pending Decisions & Open Questions` table in `spec/SPEC_INDEX.md` and `pending_decisions` array in `spec/spec_graph.json`. Query via `rule0/spec.py --pending-decisions` and enforce milestone gates with `--fail-on-blocking-decisions field_flight|release` (exact `blocking_for` match; exits `1` on blockers).
 - **Required body headings:**
   - `## Context & Evidence`
   - `## Decision`
