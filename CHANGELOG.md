@@ -2,6 +2,11 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.9.0 — Surgical SDID Context Retrieval (`--context-for`)
+
+- **Surgical Pre-Edit Context Retrieval (`rule0/spec.py`, `standards/SDID.md`, `skills/spec-distill-and-audit/SKILL.md`):**
+  - Added `query_spec_context()`, `render_context_markdown()`, `--context-for <PATH_OR_ID>` (repeatable), and `--include-bodies` (with compact Markdown and `--json` outputs) to retrieve only the owning node(s), direct `depends_on` / `dependent_nodes`, `forbidden_deps` (with `module_globs`) / `forbidden_by`, relevant `CAP-*`, `DEC-*`, `anti_specs`, `pending_decisions` / `open_questions`, and referenced schemas/contracts — failing closed on unknown targets, path escapes, or invalid spec state (#10).
+
 ## 0.8.0 — Generalized ML Hill-Climbing, Eval Auditing, Presentation Prep, Swarm & Release Standards
 
 - **ML Hill-Climbing & Model Lifecycle (`standards/ML_HILL_CLIMBING.md`, `standards/EXPERIMENT_LEDGER.md`):**

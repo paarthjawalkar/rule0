@@ -110,3 +110,16 @@ Before treating a `spec/` layer as locked:
 2. Dispatch a **cold subagent** with read access **strictly limited to `spec/`** (never `src/`, `frontend/`, `scripts/`, or prior conversation context).
 3. Ask the cold subagent to design a clean-room implementation and test plan from `spec/` alone, listing every ambiguity, missing invariant, implicit threshold, or UI framework assumption.
 4. Resolve every gap inside `spec/` (never in chat-only prose) and re-compile the index.
+
+---
+
+## 6. Surgical Pre-Edit Context Retrieval (`--context-for`)
+
+Before editing a module or resuming work after context compaction, agents can pull **only** the minimal relevant subgraph from `spec/` instead of loading the entire specification tree:
+
+```bash
+python3 <rule0>/rule0/spec.py --repo-root . --context-for <path_or_id> [--include-bodies] [--json]
+```
+
+- Accepts file paths (matched against node `module_globs` even before a new file exists on disk, or exact `CAP-*` / `DEC-*` / `schema` / `contract` paths) as well as exact node, `CAP-*`, or `DEC-*` IDs (repeatable).
+- Returns only the owning node(s), direct `depends_on` / `dependent_nodes`, `forbidden_deps` (with their `module_globs`) / `forbidden_by`, relevant `CAP-*`, `DEC-*`, `anti_specs`, `pending_decisions` / `open_questions`, and referenced schemas/contracts. Fails closed on unknown targets, path escapes, or invalid spec state.
