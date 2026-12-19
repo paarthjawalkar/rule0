@@ -2,6 +2,13 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.7.0 — First-Class SDID Pending Decisions & Open Questions Tracking
+
+- **First-Class `pending_decision` Status & `open_questions` (`rule0/spec.py`, `standards/SDID.md`):**
+  - Added `pending_decision` to `VALID_DECISION_STATUSES`, extended the YAML-subset parser to support flat mapping lists, and enforced fail-closed anti-bloat fields (`default_in_code`, `blocking_for` in `none` | `field_flight` | `release`, non-empty `options`, optional validated `tracking_issue`) on `pending_decision` ADRs and `open_questions` entries.
+- **Compiled Index & CLI Milestone Gates (`rule0/spec.py`, `skills/session-shutdown-check/SKILL.md`, `skills/spec-distill-and-audit/SKILL.md`):**
+  - Added `## Pending Decisions & Open Questions` to `SPEC_INDEX.md` and `pending_decisions` to `spec_graph.json`, added `--pending-decisions` and `--fail-on-blocking-decisions field_flight|release`, and wired `--pending-decisions` into `ssc` (#6, #7).
+
 ## 0.6.0 — Mechanical SDID Drift Prevention & Getting Started Entry Point
 
 - **Unmapped Module Coverage Gate (`rule0/spec.py`, `rule0/config.py`, `rule0/guard.py`):**
