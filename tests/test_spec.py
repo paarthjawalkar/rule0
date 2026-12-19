@@ -20,6 +20,7 @@ from rule0.spec import (
     main as spec_guard_main,
     match_module_glob,
     parse_yaml_subset_frontmatter,
+    query_spec_context,
     validate_spec,
 )
 
@@ -1135,6 +1136,237 @@ class TestSpecGuard(unittest.TestCase):
         ):
             with self.assertRaises(SpecGuardError):
                 parse_yaml_subset_frontmatter(bad, source="bad.md")
+
+    def test_context_for_profile_a_minimal_subgraph_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=False)
+            (root / "src" / "core").mkdir(parents=True)
+            (root / "src" / "core" / "watchdog.py").write_text("TIMEOUT_MS = 500\n", encoding="utf-8")
+
+            # Expand system_graph with module_globs + offline_trainer + second capability on edge_adapter
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph["nodes"][0]["module_globs"] = ["src/core/**"]
+            graph["nodes"][0]["forbidden_deps"] = ["offline_trainer"]
+            graph["nodes"][1]["module_globs"] = ["src/edge/**"]
+            graph["nodes"][1]["capabilities"] = ["CAP-002"]
+            graph["nodes"].append(
+                {
+                    "id": "offline_trainer",
+                    "name": "Offline Trainer",
+                    "tier": "eval",
+                    "purpose": "Offline GPU training only",
+                    "depends_on": [],
+                    "forbidden_deps": [],
+                    "capabilities": [],
+                    "module_globs": ["src/offline/**"],
+                }
+            )
+            graph_path.write_text(json.dumps(graph, indent=2), encoding="utf-8")
+
+            # Add open_questions on DEC-001 (core_kernel)
+            dec1 = root / "spec" / "decisions" / "DEC-001.md"
+            dec1.write_text(
+                dec1.read_text(encoding="utf-8").replace(
+                    "source_prs: [21, 25]\n",
+                    "source_prs: [21, 25]\n"
+                    "open_questions:\n"
+                    "  - id: OQ-CORE-1\n"
+                    '    question: "Allow bounded retry before safe hold?"\n'
+                    '    default_in_code: "0 retries"\n'
+                    "    blocking_for: field_flight\n"
+                    '    options: ["0 retries", "1 retry"]\n'
+                    "    tracking_issue: 42\n",
+                ),
+                encoding="utf-8",
+            )
+
+            # Add unrelated CAP-002 + DEC-003 on edge_adapter
+            (root / "spec" / "capabilities" / "CAP-002.md").write_text(
+                "---\n"
+                "id: CAP-002\n"
+                'title: "Edge Transport Adapter"\n'
+                "status: active\n"
+                "owner_node: edge_adapter\n"
+                "tier: adapter\n"
+                "schemas: []\n"
+                "decisions: [DEC-003]\n"
+                "contracts: []\n"
+                "source_issues: [30]\n"
+                "source_prs: [31]\n"
+                "---\n\n"
+                "## Purpose & Physics\nTransport framing.\n\n"
+                "## Fail-Closed Invariants\nReject corrupt frames.\n\n"
+                "## Abstract Operator Affordances\nExpose link status.\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "decisions" / "DEC-003.md").write_text(
+                "---\n"
+                "id: DEC-003\n"
+                "title: Edge Backpressure Policy\n"
+                "status: accepted\n"
+                "evidence_refs: [issue:30]\n"
+                'reopen_triggers: ["Drop rate > 1%"]\n'
+                'anti_specs: ["Never drop control frames silently"]\n'
+                "capabilities: [CAP-002]\n"
+                "source_issues: [30]\n"
+                "source_prs: [31]\n"
+                "open_questions:\n"
+                "  - id: OQ-EDGE-1\n"
+                '    question: "Resize edge buffer?"\n'
+                '    default_in_code: "64 KB fixed"\n'
+                "    blocking_for: none\n"
+                '    options: ["64 KB", "128 KB"]\n'
+                "---\n\n"
+                "## Context & Evidence\nIssue 30.\n\n"
+                "## Decision\nBounded queue.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNo silent drops.\n",
+                encoding="utf-8",
+            )
+
+            # 1. Query by existing AND not-yet-created file under src/core/**
+            for q_path in ("src/core/watchdog.py", "src/core/new_guard.py"):
+                rc, out = _run_cli(["--repo-root", str(root), "--context-for", q_path, "--json"])
+                self.assertEqual(rc, 0, out)
+                ctx = json.loads(out)["context_for"]
+                self.assertTrue(ctx["ok"])
+                self.assertEqual([n["id"] for n in ctx["nodes"]], ["core_kernel"])
+                self.assertEqual([n["id"] for n in ctx["neighbors"]["dependent_nodes"]], ["edge_adapter"])
+                self.assertEqual([n["id"] for n in ctx["neighbors"]["forbidden_deps"]], ["offline_trainer"])
+                self.assertEqual(ctx["neighbors"]["forbidden_deps"][0]["module_globs"], ["src/offline/**"])
+                self.assertEqual([c["id"] for c in ctx["capabilities"]], ["CAP-001"])
+                self.assertEqual([d["id"] for d in ctx["decisions"]], ["DEC-001", "DEC-002"])
+                self.assertNotIn("body", ctx["capabilities"][0])
+                self.assertNotIn("body", ctx["decisions"][0])
+                self.assertEqual([a["decision_id"] for a in ctx["anti_specs"]], ["DEC-001", "DEC-002"])
+                self.assertEqual([p["item_id"] for p in ctx["pending_decisions"]], ["OQ-CORE-1"])
+                # Unrelated edge_adapter items MUST NOT leak into core_kernel slice
+                self.assertNotIn("CAP-002", out)
+                self.assertNotIn("DEC-003", out)
+                self.assertNotIn("OQ-EDGE-1", out)
+
+            # 2. Plain-text rendering with --include-bodies
+            rc_md, out_md = _run_cli(
+                ["--repo-root", str(root), "--context-for", "src/core/watchdog.py", "--include-bodies"]
+            )
+            self.assertEqual(rc_md, 0, out_md)
+            self.assertIn("# SDID Context Slice (src/core/watchdog.py)", out_md)
+            self.assertIn("Forbidden Deps (Do Not Import):", out_md)
+            self.assertIn("offline_trainer", out_md)
+            self.assertIn("## Anti-Specs (Do Not Rebuild)", out_md)
+            self.assertIn("## Pending Decisions & Open Questions", out_md)
+            self.assertIn("OQ-CORE-1", out_md)
+            self.assertIn("Enforce deterministic hold when telemetry age exceeds 500 ms.", out_md)
+            self.assertIn("Lock watchdog threshold at 500 ms.", out_md)
+
+            # 3. Query by node ID, capability ID, decision ID, schema path, contract path, and multiple targets
+            self.assertEqual(
+                [n["id"] for n in query_spec_context(root, ["core_kernel"])["nodes"]],
+                ["core_kernel"],
+            )
+            self.assertEqual(
+                [c["id"] for c in query_spec_context(root, ["CAP-001"])["capabilities"]],
+                ["CAP-001"],
+            )
+            self.assertEqual(
+                [d["id"] for d in query_spec_context(root, ["DEC-001"])["decisions"]],
+                ["DEC-001", "DEC-002"],
+            )
+            self.assertEqual(
+                [c["id"] for c in query_spec_context(root, ["spec/schemas/telemetry.schema.json"])["capabilities"]],
+                ["CAP-001"],
+            )
+            self.assertEqual(
+                [c["id"] for c in query_spec_context(root, ["spec/contracts/CONTRACT-001.md"])["capabilities"]],
+                ["CAP-001"],
+            )
+            multi = query_spec_context(root, ["src/core/watchdog.py", "edge_adapter"])
+            self.assertTrue(multi["ok"])
+            self.assertEqual([n["id"] for n in multi["nodes"]], ["core_kernel", "edge_adapter"])
+            self.assertEqual([c["id"] for c in multi["capabilities"]], ["CAP-001", "CAP-002"])
+
+            # 4. Fail-closed on unmapped path, unknown ID, path traversal, and absolute escape
+            for bad_target, expected_msg in (
+                ("src/unknown.py", "matched 0 nodes"),
+                ("NOPE_NODE", "matched 0 nodes"),
+                ("../escape.py", "escapes repo_root"),
+                ("/etc/passwd", "escapes repo_root"),
+            ):
+                rc_bad, out_bad = _run_cli(["--repo-root", str(root), "--context-for", bad_target, "--json"])
+                self.assertEqual(rc_bad, 1, out_bad)
+                err_txt = "\n".join(json.loads(out_bad)["context_for"]["errors"])
+                self.assertIn(expected_msg, err_txt)
+
+            # 5. --include-bodies without --context-for fails via argparse
+            with self.assertRaises(SystemExit) as ctx_err:
+                spec_guard_main(["--repo-root", str(root), "--include-bodies"])
+            self.assertNotEqual(ctx_err.exception.code, 0)
+
+    def test_context_for_profile_b_monorepo_custom_spec_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = root / "docs" / "spec"
+            (spec / "architecture").mkdir(parents=True)
+            (spec / "schemas").mkdir(parents=True)
+            (spec / "capabilities").mkdir(parents=True)
+            (spec / "decisions").mkdir(parents=True)
+            (spec / "contracts").mkdir(parents=True)
+            (root / ".agents").mkdir(parents=True)
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["backend/app"], "strict_src_dirs": ["backend/app"]},
+                        "spec": {"spec_dir": "docs/spec"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (spec / "architecture" / "system_graph.json").write_text(
+                json.dumps(
+                    {
+                        "nodes": [
+                            {
+                                "id": "api",
+                                "name": "API Service",
+                                "tier": "service",
+                                "purpose": "HTTP API layer",
+                                "depends_on": [],
+                                "forbidden_deps": ["billing"],
+                                "capabilities": ["CAP-API"],
+                                "module_globs": ["backend/app/api/**"],
+                            },
+                            {
+                                "id": "billing",
+                                "name": "Billing Service",
+                                "tier": "service",
+                                "purpose": "Payments engine",
+                                "depends_on": [],
+                                "forbidden_deps": [],
+                                "capabilities": ["CAP-BILL"],
+                                "module_globs": ["backend/app/billing/**"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for cid, nid, title in (("CAP-API", "api", "API"), ("CAP-BILL", "billing", "Billing")):
+                (spec / "capabilities" / f"{cid}.md").write_text(
+                    f"---\nid: {cid}\ntitle: {title}\nstatus: active\nowner_node: {nid}\n"
+                    "tier: service\nschemas: []\ndecisions: []\ncontracts: []\n"
+                    "source_issues: []\nsource_prs: []\n---\n\n"
+                    "## Purpose & Physics\nP.\n\n## Fail-Closed Invariants\nI.\n\n"
+                    "## Abstract Operator Affordances\nA.\n",
+                    encoding="utf-8",
+                )
+
+            ctx = query_spec_context(root, ["backend/app/api/routes.py"])
+            self.assertTrue(ctx["ok"], ctx["errors"])
+            self.assertEqual([n["id"] for n in ctx["nodes"]], ["api"])
+            self.assertEqual([c["id"] for c in ctx["capabilities"]], ["CAP-API"])
+            self.assertEqual([n["id"] for n in ctx["neighbors"]["forbidden_deps"]], ["billing"])
 
 
 if __name__ == "__main__":

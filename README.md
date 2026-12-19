@@ -84,6 +84,7 @@ python3 rule0/guard.py --repo-root . --check --no-cache
 python3 -m unittest discover -s tests -v
 # In consumer repos adopting Spec-Driven Iterative Development (SDID):
 python3 rule0/spec.py --repo-root . --check --check-index-fresh
+python3 rule0/spec.py --repo-root . --context-for <path_or_node>
 ```
 
 See [`HARNESS_INTEGRATION.md`](HARNESS_INTEGRATION.md) for mounting `rule0` in Antigravity, Devin, Codex, Claude Code, Cursor, or CI.

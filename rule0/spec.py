@@ -2108,6 +2108,362 @@ def audit_spec_module_coverage(
     return violations
 
 
+def _compact_node_summary(node: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "id": node["id"],
+        "name": node["name"],
+        "tier": node["tier"],
+        "purpose": node["purpose"],
+    }
+    if node.get("module_globs"):
+        out["module_globs"] = list(node["module_globs"])
+    return out
+
+
+def _resolve_context_target_path(raw_target: str, root: Path) -> str:
+    """Resolve a target path strictly inside ``root`` without requiring it to exist on disk."""
+    if "\x00" in raw_target:
+        raise SpecGuardError(f"Target {raw_target!r} contains NUL byte")
+    cand = Path(raw_target)
+    if cand.is_absolute() or (len(raw_target) >= 2 and raw_target[1] == ":"):
+        resolved = cand.resolve()
+        try:
+            return resolved.relative_to(root).as_posix()
+        except ValueError as exc:
+            raise SpecGuardError(f"Target {raw_target!r} escapes repo_root") from exc
+    resolved = resolve_inside_root(raw_target, root, field="context_for", source="ContextQuery")
+    return resolved.relative_to(root).as_posix()
+
+
+def query_spec_context(
+    repo_root: Path,
+    targets: Sequence[str],
+    *,
+    spec_dir: Optional[str] = None,
+    ledger_path: Optional[Path] = None,
+    ledger_paths: Sequence[Path | str] = (),
+    verify_ledger: bool = False,
+    include_bodies: bool = False,
+    config: Optional[ProjectConfig] = None,
+) -> Dict[str, Any]:
+    """Return the minimal SDID subgraph relevant to one or more file paths or spec IDs.
+
+    Each target matches (in order): exact node ID, capability ID, decision ID, or a
+    repo-relative/in-repo path matched against node `module_globs`, capability path,
+    decision path, schema path, or contract path. Fails closed on unknown targets,
+    path escapes, or invalid spec state.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+
+    if not targets:
+        return {
+            "ok": False,
+            "errors": ["[ContextQuery] At least one --context-for target is required"],
+            "spec_dir": eff_spec_dir,
+        }
+
+    validated = validate_spec(
+        root,
+        spec_dir=eff_spec_dir,
+        ledger_path=ledger_path,
+        ledger_paths=ledger_paths,
+        verify_ledger=verify_ledger,
+        config=cfg,
+    )
+    if not validated["ok"]:
+        return {
+            "ok": False,
+            "errors": validated["errors"],
+            "spec_dir": validated["spec_dir"],
+        }
+
+    nodes = validated["nodes"]
+    caps = validated["capabilities"]
+    decs = validated["decisions"]
+    schemas = validated["schemas"]
+    contracts = set(validated["contracts"])
+
+    caps_by_path = {c["path"]: cid for cid, c in caps.items()}
+    decs_by_path = {d["path"]: did for did, d in decs.items()}
+
+    matched_node_ids: Set[str] = set()
+    matched_cap_ids: Set[str] = set()
+    matched_dec_ids: Set[str] = set()
+    resolved_targets: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    for raw_target in targets:
+        target = str(raw_target).strip()
+        if not target:
+            errors.append("[ContextQuery] Empty --context-for target")
+            continue
+
+        if target in nodes:
+            matched_node_ids.add(target)
+            matched_cap_ids.update(nodes[target]["capabilities"])
+            resolved_targets.append({"target": target, "matched_by": "node_id", "matches": [target]})
+            continue
+        if target in caps:
+            matched_cap_ids.add(target)
+            matched_node_ids.add(caps[target]["owner_node"])
+            resolved_targets.append({"target": target, "matched_by": "capability_id", "matches": [target]})
+            continue
+        if target in decs:
+            matched_dec_ids.add(target)
+            for cid in decs[target]["capabilities"]:
+                matched_cap_ids.add(cid)
+                if cid in caps:
+                    matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "matched_by": "decision_id", "matches": [target]})
+            continue
+
+        try:
+            rel_posix = _resolve_context_target_path(target, root)
+        except SpecGuardError as exc:
+            errors.append(f"[ContextQuery] {exc}")
+            continue
+
+        path_matched = False
+        glob_hits = sorted(
+            nid
+            for nid, node in nodes.items()
+            if any(match_module_glob(rel_posix, g) for g in (node.get("module_globs") or ()))
+        )
+        if glob_hits:
+            path_matched = True
+            for nid in glob_hits:
+                matched_node_ids.add(nid)
+                matched_cap_ids.update(nodes[nid]["capabilities"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "module_glob", "matches": glob_hits})
+
+        if rel_posix in caps_by_path:
+            path_matched = True
+            cid = caps_by_path[rel_posix]
+            matched_cap_ids.add(cid)
+            matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "capability_path", "matches": [cid]})
+
+        if rel_posix in decs_by_path:
+            path_matched = True
+            did = decs_by_path[rel_posix]
+            matched_dec_ids.add(did)
+            for cid in decs[did]["capabilities"]:
+                matched_cap_ids.add(cid)
+                if cid in caps:
+                    matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "decision_path", "matches": [did]})
+
+        if rel_posix in schemas:
+            path_matched = True
+            ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["schemas"])
+            for cid in ref_caps:
+                matched_cap_ids.add(cid)
+                matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "schema_path", "matches": ref_caps})
+
+        if rel_posix in contracts:
+            path_matched = True
+            ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["contracts"])
+            for cid in ref_caps:
+                matched_cap_ids.add(cid)
+                matched_node_ids.add(caps[cid]["owner_node"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "contract_path", "matches": ref_caps})
+
+        if not path_matched:
+            errors.append(
+                f"[ContextQuery] Target {raw_target!r} matched 0 nodes, capabilities, decisions, "
+                f"schemas, or contracts in {validated['spec_dir']}"
+            )
+
+    if errors:
+        return {
+            "ok": False,
+            "errors": errors,
+            "spec_dir": validated["spec_dir"],
+            "targets": resolved_targets,
+        }
+
+    # Expand decisions, schemas, and contracts strictly from the matched capabilities
+    matched_schema_paths: Set[str] = set()
+    matched_contract_paths: Set[str] = set()
+    for cid in sorted(matched_cap_ids):
+        cap = caps.get(cid)
+        if not cap:
+            continue
+        matched_dec_ids.update(cap["decisions"])
+        matched_schema_paths.update(cap["schemas"])
+        matched_contract_paths.update(cap["contracts"])
+
+    # Also keep directly queried schema/contract paths even if unreferenced by any capability
+    for entry in resolved_targets:
+        if entry["matched_by"] == "schema_path":
+            matched_schema_paths.add(entry["normalized"])
+        elif entry["matched_by"] == "contract_path":
+            matched_contract_paths.add(entry["normalized"])
+
+    # Neighbor topology around matched nodes
+    depends_on_ids: Set[str] = set()
+    dependent_ids: Set[str] = set()
+    forbidden_ids: Set[str] = set()
+    forbidden_by_ids: Set[str] = set()
+
+    for nid in matched_node_ids:
+        node = nodes[nid]
+        depends_on_ids.update(dep for dep in node["depends_on"] if dep not in matched_node_ids)
+        forbidden_ids.update(fdep for fdep in node["forbidden_deps"] if fdep in nodes)
+    for other_id, other_node in nodes.items():
+        if other_id not in matched_node_ids and any(dep in matched_node_ids for dep in other_node["depends_on"]):
+            dependent_ids.add(other_id)
+        if any(fdep in matched_node_ids for fdep in other_node["forbidden_deps"]):
+            forbidden_by_ids.add(other_id)
+
+    cap_list: List[Dict[str, Any]] = []
+    for cid in sorted(matched_cap_ids):
+        if cid not in caps:
+            continue
+        c_copy = dict(caps[cid])
+        if include_bodies:
+            c_path = resolve_inside_root(c_copy["path"], root, field="capability_path", source="ContextQuery")
+            c_copy["body"] = parse_yaml_subset_frontmatter(
+                c_path.read_text(encoding="utf-8"), source=c_copy["path"]
+            ).body.strip()
+        cap_list.append(c_copy)
+
+    dec_list: List[Dict[str, Any]] = []
+    for did in sorted(matched_dec_ids):
+        if did not in decs:
+            continue
+        d_copy = dict(decs[did])
+        if include_bodies:
+            d_path = resolve_inside_root(d_copy["path"], root, field="decision_path", source="ContextQuery")
+            d_copy["body"] = parse_yaml_subset_frontmatter(
+                d_path.read_text(encoding="utf-8"), source=d_copy["path"]
+            ).body.strip()
+        dec_list.append(d_copy)
+
+    anti_specs: List[Dict[str, str]] = []
+    for d_item in dec_list:
+        for anti in d_item["anti_specs"]:
+            anti_specs.append({"decision_id": d_item["id"], "status": d_item["status"], "anti_spec": anti})
+    anti_specs.sort(key=lambda item: (item["decision_id"], item["anti_spec"]))
+
+    pending_slice = [
+        dict(item)
+        for item in (validated.get("pending_decisions") or ())
+        if item["decision_id"] in matched_dec_ids
+    ]
+
+    return {
+        "ok": True,
+        "errors": [],
+        "spec_dir": validated["spec_dir"],
+        "targets": resolved_targets,
+        "nodes": [dict(nodes[nid]) for nid in sorted(matched_node_ids)],
+        "neighbors": {
+            "depends_on": [_compact_node_summary(nodes[nid]) for nid in sorted(depends_on_ids)],
+            "dependent_nodes": [_compact_node_summary(nodes[nid]) for nid in sorted(dependent_ids)],
+            "forbidden_deps": [_compact_node_summary(nodes[nid]) for nid in sorted(forbidden_ids)],
+            "forbidden_by": [_compact_node_summary(nodes[nid]) for nid in sorted(forbidden_by_ids)],
+        },
+        "capabilities": cap_list,
+        "decisions": dec_list,
+        "schemas": [dict(schemas[sp]) for sp in sorted(matched_schema_paths) if sp in schemas],
+        "contracts": sorted(matched_contract_paths),
+        "anti_specs": anti_specs,
+        "pending_decisions": pending_slice,
+    }
+
+
+def render_context_markdown(ctx: Mapping[str, Any]) -> str:
+    """Render a compact, agent-friendly Markdown summary of a `query_spec_context()` slice."""
+    target_labels = ", ".join(t["target"] for t in ctx.get("targets", ()))
+    lines: List[str] = [f"# SDID Context Slice ({target_labels})", ""]
+
+    nodes = list(ctx.get("nodes") or ())
+    neighbors = ctx.get("neighbors") or {}
+    lines.append("## Nodes")
+    if not nodes:
+        lines.append("- None")
+    for node in nodes:
+        globs = ", ".join(node.get("module_globs") or ()) or "-"
+        lines.append(f"- `{node['id']}` (`{node['tier']}`) — {node['purpose']} (globs: `{globs}`)")
+
+    for label, key in (
+        ("Depends On", "depends_on"),
+        ("Dependent Nodes", "dependent_nodes"),
+        ("Forbidden Deps (Do Not Import)", "forbidden_deps"),
+        ("Forbidden By", "forbidden_by"),
+    ):
+        items = list(neighbors.get(key) or ())
+        if items:
+            formatted = ", ".join(
+                f"`{it['id']}`" + (f" (`{', '.join(it['module_globs'])}`)" if it.get("module_globs") else "")
+                for it in items
+            )
+            lines.append(f"- **{label}:** {formatted}")
+
+    lines.extend(["", "## Capabilities"])
+    caps = list(ctx.get("capabilities") or ())
+    if not caps:
+        lines.append("- None")
+    for cap in caps:
+        lines.append(
+            f"- `{cap['id']}` (`{cap['status']}`) — {cap['title']} (`{cap['path']}`)"
+        )
+        if cap.get("schemas"):
+            lines.append(f"  - schemas: {', '.join(f'`{s}`' for s in cap['schemas'])}")
+        if cap.get("contracts"):
+            lines.append(f"  - contracts: {', '.join(f'`{c}`' for c in cap['contracts'])}")
+        if cap.get("body"):
+            lines.extend(["", cap["body"], ""])
+
+    lines.extend(["", "## Decisions"])
+    decs = list(ctx.get("decisions") or ())
+    if not decs:
+        lines.append("- None")
+    for dec in decs:
+        lines.append(f"- `{dec['id']}` (`{dec['status']}`) — {dec['title']} (`{dec['path']}`)")
+        if dec.get("reopen_triggers"):
+            lines.append(f"  - reopen_triggers: {'; '.join(dec['reopen_triggers'])}")
+        if dec.get("evidence_refs"):
+            lines.append(f"  - evidence_refs: {', '.join(dec['evidence_refs'])}")
+        if dec.get("body"):
+            lines.extend(["", dec["body"], ""])
+
+    lines.extend(["", "## Anti-Specs (Do Not Rebuild)"])
+    antis = list(ctx.get("anti_specs") or ())
+    if not antis:
+        lines.append("- None")
+    for anti in antis:
+        lines.append(f"- `{anti['decision_id']}` (`{anti['status']}`): {anti['anti_spec']}")
+
+    lines.extend(["", "## Pending Decisions & Open Questions"])
+    pend = list(ctx.get("pending_decisions") or ())
+    if not pend:
+        lines.append("- None")
+    for item in pend:
+        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
+        lines.append(
+            f"- `{item['decision_id']}` ({item['kind']}:{item['item_id']}) "
+            f"[blocking_for={item['blocking_for']}] {item['summary']} "
+            f"| default_in_code: {item['default_in_code']} "
+            f"| options: {'; '.join(item['options'])}{ti}"
+        )
+
+    schemas = list(ctx.get("schemas") or ())
+    contracts = list(ctx.get("contracts") or ())
+    if schemas or contracts:
+        lines.extend(["", "## Schemas & Contracts"])
+        for sch in schemas:
+            lines.append(f"- Schema `{sch['path']}` ({sch['title']}, `{sch['type']}`)")
+        for ctr in contracts:
+            lines.append(f"- Contract `{ctr}`")
+
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="rule0 Spec-Driven Iterative Development (SDID) Guard & Index Compiler")
     parser.add_argument("--repo-root", type=str, default=".", help="Target repository root")
@@ -2159,11 +2515,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Fail closed (exit 1) if any pending_decision or open_question has blocking_for equal to the given milestone",
     )
+    parser.add_argument(
+        "--context-for",
+        action="append",
+        default=[],
+        metavar="PATH_OR_ID",
+        help="Return minimal SDID subgraph (nodes, capabilities, decisions, anti_specs, open_questions, forbidden_deps) relevant to a file path, node ID, CAP ID, or DEC ID (repeatable)",
+    )
+    parser.add_argument(
+        "--include-bodies",
+        action="store_true",
+        help="With --context-for, also inline Markdown bodies of matched CAP-* and DEC-* files",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
 
     if args.disallow_ambiguous_ownership and not args.check_module_coverage:
         parser.error("--disallow-ambiguous-ownership requires --check-module-coverage")
+
+    if args.include_bodies and not args.context_for:
+        parser.error("--include-bodies requires --context-for")
 
     if not any(
         [
@@ -2175,12 +2546,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.check_module_coverage,
             args.pending_decisions,
             args.fail_on_blocking_decisions is not None,
+            bool(args.context_for),
         ]
     ):
         parser.error(
             "Specify at least one action: --check, --compile-index, --check-index-fresh, "
             "--coverage-report, --check-graph-imports, --check-module-coverage, "
-            "--pending-decisions, or --fail-on-blocking-decisions"
+            "--pending-decisions, --fail-on-blocking-decisions, or --context-for"
         )
 
     root = Path(args.repo_root).resolve()
@@ -2358,6 +2730,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 for v in mc_violations:
                     print(f"SPEC VIOLATION: {v}")
+
+    if args.context_for:
+        ctx = query_spec_context(
+            root,
+            args.context_for,
+            spec_dir=eff_spec_dir,
+            ledger_paths=args.ledger_path,
+            verify_ledger=args.verify_ledger,
+            include_bodies=args.include_bodies,
+            config=cfg,
+        )
+        if not ctx["ok"]:
+            exit_code = 1
+        if args.json:
+            json_payload["context_for"] = ctx
+        else:
+            if ctx["ok"]:
+                print(render_context_markdown(ctx))
+            else:
+                for err in ctx["errors"]:
+                    print(f"SPEC VIOLATION: {err}")
 
     if args.json:
         json_payload["ok"] = exit_code == 0
