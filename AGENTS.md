@@ -12,6 +12,10 @@ This repository is the shared, harness-agnostic foundation for disciplined agent
 - **Proactive Audits ("Looking for Trouble"):** [`standards/LOOKING_FOR_TROUBLE.md`](standards/LOOKING_FOR_TROUBLE.md).
 - **Parallel Work Queue & Rolling Integration Train:** [`standards/WORK_QUEUE_AND_TRAIN.md`](standards/WORK_QUEUE_AND_TRAIN.md).
 - **Experiment Ledger & Golden Checkpoint Vault:** [`standards/EXPERIMENT_LEDGER.md`](standards/EXPERIMENT_LEDGER.md).
+- **ML Hill-Climbing & Model Lifecycle:** [`standards/ML_HILL_CLIMBING.md`](standards/ML_HILL_CLIMBING.md).
+- **Side-by-Side Eval & Two-Pass Output Audit:** [`standards/EVAL_AND_OUTPUT_AUDIT.md`](standards/EVAL_AND_OUTPUT_AUDIT.md).
+- **Release, Pre-Prod & Deployment Hygiene:** [`standards/RELEASE_AND_DEPLOY.md`](standards/RELEASE_AND_DEPLOY.md).
+- **Presentation & Technical Deck Prep:** [`skills/presentation-prep/SKILL.md`](skills/presentation-prep/SKILL.md).
 - **Long-Job Active Monitoring:** [`standards/LONG_JOB_MONITORING.md`](standards/LONG_JOB_MONITORING.md).
 
 ## Maintainer Invariants

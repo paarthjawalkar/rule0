@@ -15,7 +15,7 @@ Works out of the box with **Antigravity, Claude Code, OpenAI Codex, Devin, Curso
 Paste this prompt into your AI coding agent inside any new or existing ("brownfield") repository:
 
 ```markdown
-Attach https://github.com/rwalsh849/rule0.git as a Git submodule at `.rule0` pinned to `v0.7.0`,
+Attach https://github.com/rwalsh849/rule0.git as a Git submodule at `.rule0` pinned to `v0.8.0`,
 then follow `.rule0/skills/adopt-rule0/SKILL.md` end-to-end:
 1. Discover this repo's architecture and generate `.agents/rule0.json` (plus `.agents/skills.json`
    and, if using Antigravity, `.agents/plugins.json`).
@@ -34,7 +34,7 @@ before committing or merging to `main`.
 
 ```bash
 git submodule add https://github.com/rwalsh849/rule0.git .rule0
-git -C .rule0 checkout v0.7.0
+git -C .rule0 checkout v0.8.0
 python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json
 sh .rule0/enforcement/git-hooks/install_hooks.sh
 ```
@@ -50,6 +50,7 @@ See [`HARNESS_INTEGRATION.md`](HARNESS_INTEGRATION.md) for harness-specific wiri
 | Run a proactive codebase / live-system audit | [`skills/looking-for-trouble/SKILL.md`](skills/looking-for-trouble/SKILL.md) |
 | Distill proven prototypes & ledger runs into `spec/` (SDID) | [`skills/spec-distill-and-audit/SKILL.md`](skills/spec-distill-and-audit/SKILL.md) + `rule0/spec.py --check --verify-ledger` |
 | Run a pre-close audit (`ssc`) or tear down a worktree (`ctw`) | [`skills/session-shutdown-check/SKILL.md`](skills/session-shutdown-check/SKILL.md) / [`skills/close-the-worktree/SKILL.md`](skills/close-the-worktree/SKILL.md) |
+| Prepare an audience-calibrated technical deck or visuals | [`skills/presentation-prep/SKILL.md`](skills/presentation-prep/SKILL.md) |
 
 ## Engineering Philosophy: Spec-Driven Iterative Development (SDID)
 
@@ -69,8 +70,8 @@ Traditional Spec-Driven Development (SDD) assumes you can write a perfect specif
 ## Layout
 
 - `rule0/` — Pure-stdlib Python `>= 3.12` package (`config.py`, `hook_python.py`, `guard.py`, `spec.py`, `ledger.py`, `queue.py`, `train.py`, `worktree.py`, `bootstrap.py`).
-- `standards/` — Harness-agnostic engineering policies (`RULE0.md`, `SDID.md`, `GITHUB_WORKFLOW.md`, `LOOKING_FOR_TROUBLE.md`, `WORK_QUEUE_AND_TRAIN.md`, `EXPERIMENT_LEDGER.md`, `LONG_JOB_MONITORING.md`).
-- `skills/` — Open Agent Skills (`SKILL.md` with YAML frontmatter, written in capability terms for any harness, including `adopt-rule0`, `looking-for-trouble`, `rule0-diff-audit`, `session-shutdown-check`, `close-the-worktree`, `pr-integration-train`, `work-queue`, and `spec-distill-and-audit`).
+- `standards/` — Harness-agnostic engineering policies (`RULE0.md`, `SDID.md`, `GITHUB_WORKFLOW.md`, `LOOKING_FOR_TROUBLE.md`, `WORK_QUEUE_AND_TRAIN.md`, `EXPERIMENT_LEDGER.md`, `ML_HILL_CLIMBING.md`, `EVAL_AND_OUTPUT_AUDIT.md`, `RELEASE_AND_DEPLOY.md`, `LONG_JOB_MONITORING.md`).
+- `skills/` — Open Agent Skills (`SKILL.md` with YAML frontmatter, written in capability terms for any harness, including `adopt-rule0`, `looking-for-trouble`, `rule0-diff-audit`, `session-shutdown-check`, `close-the-worktree`, `pr-integration-train`, `work-queue`, `spec-distill-and-audit`, and `presentation-prep`).
 - `enforcement/` — Portable Git hooks (`pre-commit`, `pre-push`) and reusable GitHub Actions CI (`rule0-ci.yml`).
 - `adapters/antigravity/` — Optional Antigravity plugin bundle, lifecycle hooks (`PreInvocation`/`PreToolUse`/`Stop`), and `/swarm` Mode A orchestration.
 - `examples/` — Reference `.agents/rule0.json` and repo-check plugins for both single-package (`examples/single-package/`) and monorepo (`examples/monorepo/`) profiles.

@@ -1,6 +1,6 @@
 # Experiment Ledger & Golden Checkpoint Standard
 
-> Harness-agnostic scientific reproducibility rules backed by `rule0/ledger.py`.
+> Harness-agnostic scientific reproducibility rules backed by `rule0/ledger.py`. For iterative modeling methodology (grouped splits, synthetic grounding, ablation attribution, `Tier 0–3` retraining, capacity-wall stop rule, and regime-conditional routing), see [`ML_HILL_CLIMBING.md`](ML_HILL_CLIMBING.md).
 
 ---
 
