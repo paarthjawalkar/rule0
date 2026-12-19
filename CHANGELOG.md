@@ -2,6 +2,19 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.8.0 — Generalized ML Hill-Climbing, Eval Auditing, Presentation Prep, Swarm & Release Standards
+
+- **ML Hill-Climbing & Model Lifecycle (`standards/ML_HILL_CLIMBING.md`, `standards/EXPERIMENT_LEDGER.md`):**
+  - Added group-aware splits & locked zero-shot holdouts, real-data grounding & synthetic disclosure, mechanistic ablation attribution & no synthetic backfills, `Tier 0–3` retraining with the capacity-wall stop rule & read-only drift monitoring, fail-closed promotion gates, and regime-conditional routing (#9).
+- **Presentation & Technical Deck Prep (`skills/presentation-prep/SKILL.md`):**
+  - Added audience identification & tailored detail level, prose/acronym hygiene, example-once generic framing, reproducible visuals & modeled-vs-measured honesty, reserve slides, and numeric-parity auditing (#9).
+- **Side-by-Side Eval & Two-Pass Output Auditing (`standards/EVAL_AND_OUTPUT_AUDIT.md`):**
+  - Added production-faithful baseline-vs-candidate human review gates and two-pass raw-output audits (automated invariants + manual inspection including visual-contrast honesty and symptom-vs-capability separation) (#9).
+- **Swarm Efficiency & Worker Prompt Deliverables (`standards/WORK_QUEUE_AND_TRAIN.md` §§4–5):**
+  - Added lane-specific deliverables, zero silent `"pre-existing"` test waivers, fresh worker rotation, zero board chatter, single-call sweeps, complexity-based model tiering, two-phase long jobs, resource mutexes & 2-deep max contract stacking, and micro-`ssc` follow-up harvesting (#9).
+- **Release, Pre-Prod & Deployment Hygiene (`standards/RELEASE_AND_DEPLOY.md`, `standards/GITHUB_WORKFLOW.md`):**
+  - Added separate `"cut release"` vs. `"deploy"`, **roll back** default in production vs. **iterate forward** in prod-like pre-prod, pre-agreed post-deploy validation plan, release & `main` freeze during prod recovery, blast-radius ceiling & two-step wave splitting, declarative one-off migrations, commit-bound pre-prod receipts, and read-only prod diagnostics (#9).
+
 ## 0.7.0 — First-Class SDID Pending Decisions & Open Questions Tracking
 
 - **First-Class `pending_decision` Status & `open_questions` (`rule0/spec.py`, `standards/SDID.md`):**
