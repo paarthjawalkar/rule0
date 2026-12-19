@@ -40,6 +40,23 @@ When executing inside a stateless remote sandbox that lacks local datasets, GPUs
 
 Every prompt generated for a local or remote worker MUST end with an explicit **Expected Deliverable** block specifying:
 - Exact verification commands to pass before committing,
-- Whether to push + open a PR (and its target `--base` branch), open a Draft PR handoff, or stay strictly read-only,
-- Explicit stop boundary (never merge to `main`, tag, or deploy without authorization),
+- **Lane-specific end state:**
+  - *Local worktree implementation:* commit, push, open a properly labeled PR targeting `--base <branch>` referencing the issue (`Closes #<N>` + clickable URL), and stop strictly before merging to `main`, tagging, or deploying.
+  - *Remote sandbox implementation:* claim via queue tooling, run full pre-push unit/static checks, push and open a PR (or Draft PR `needs-local-context` handoff when local data/hardware/credentials are absent).
+  - *Read-only investigation:* explicitly state zero file edits, zero commits, and zero PRs.
+- **Zero silent `"pre-existing"` waivers:** Workers MUST NOT dismiss failing checks as `"pre-existing"` without citing (or flagging for creation) a tracking GitHub issue.
 - A mandatory `Follow-ups / Unlogged Discoveries:` block (or `None`) so discovered issues never evaporate between sessions.
+
+---
+
+## 5. Multi-Agent Swarm Efficiency & Context Hygiene
+
+When running parallel multi-agent sessions against a rolling integration train:
+
+1. **Fresh Worker Rotation:** Rotate/retire coding workers every `1–2` merged PRs (or immediately after any `M`/`L`/ML task) with fresh unique session names to avoid context-age bloat. Reset long-lived coordinator, triage, and merge-train roles every `~10` batches at a `main` promotion checkpoint. Clean up any isolated local services/indices before permanently deleting a worker's workspace.
+2. **Zero Board Chatter & Non-Blocking Coordination:** Ban `"standing by"` and acknowledgment-only messages. Idle workers wait silently until explicitly `@mentioned`; coordinators end user-facing turns cleanly without blocking the UI on wait calls.
+3. **Single-Call Scripted Verification & Sweeps:** Prefer one combined pre-push verification command per PR and one deterministic merge-train sweep command (`rule0/train.py`) over multi-turn manual shell loops.
+4. **Complexity-Based Model Tiering:** Use lighter/faster models for routine `XS`, triage, and merge-train sweep roles; reserve stronger models for `S`–`L`, ML/research, and non-trivial conflict escalations (while strictly respecting any user-configured model-family policy).
+5. **Two-Phase Detached Long Jobs:** Launch long training/build/evaluation runs detached and wake on scheduled timers with explicit exit conditions ([`LONG_JOB_MONITORING.md`](LONG_JOB_MONITORING.md)) rather than polling in tight loops.
+6. **Resource-Aware Mutexes & Selective 2-Deep Stacking:** Probe host CPU, RAM, accelerator, and shared-service availability fail-closed before scaling parallel workers (`<= 1` mutex for exclusive heavy resources such as GPUs or shared local services). Standard single-PR branching off `integrate/train` is the default; allow at most **2-deep** branch stacking strictly across file-disjoint frozen API-to-UI contracts (never hub files or binary ML checkpoints).
+7. **Micro-`ssc` Follow-Up Harvest:** Whenever a worker reports non-`None` items under `Follow-ups / Unlogged Discoveries:` (and at every drift-cap checkpoint), triage and file actionable items as tracked GitHub issues so discoveries are never lost between sprints.
