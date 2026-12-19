@@ -844,6 +844,298 @@ class TestSpecGuard(unittest.TestCase):
             self.assertIn("backend/app/workers/jobs.py", viols[0])
             self.assertNotIn("backend/app/api/routes.py", viols[0])
 
+    def test_pending_decision_and_open_questions_compile_cli_and_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=True)
+
+            # Register DEC-003 in CAP-001 decisions list
+            cap1 = root / "spec" / "capabilities" / "CAP-001.md"
+            cap1.write_text(
+                cap1.read_text(encoding="utf-8").replace("  - DEC-002\n", "  - DEC-002\n  - DEC-003\n"),
+                encoding="utf-8",
+            )
+
+            # Add open_questions (block list options + inline list options + defaulted id) to accepted DEC-001
+            dec1 = root / "spec" / "decisions" / "DEC-001.md"
+            dec1.write_text(
+                dec1.read_text(encoding="utf-8").replace(
+                    "source_prs: [21, 25]\n",
+                    "source_prs: [21, 25]\n"
+                    "open_questions:\n"
+                    "  - id: OQ-RETRY\n"
+                    '    question: "Allow one bounded retry before hold?"\n'
+                    '    default_in_code: "0 retries (immediate safe hold)"\n'
+                    "    blocking_for: none\n"
+                    "    options:\n"
+                    '      - "0 retries"\n'
+                    '      - "1 retry within 100ms"\n'
+                    "    tracking_issue: https://github.com/acme/repo/issues/77\n"
+                    '  - question: "Persist stall trace to disk?"\n'
+                    '    default_in_code: "In-memory ring buffer only"\n'
+                    "    blocking_for: field_flight\n"
+                    '    options: ["ring buffer", "append-only jsonl"]\n'
+                    '    tracking_issue: "acme/repo#88"\n',
+                ),
+                encoding="utf-8",
+            )
+
+            # Add whole pending_decision ADR (DEC-003) blocking release
+            dec3 = root / "spec" / "decisions" / "DEC-003.md"
+            dec3.write_text(
+                "---\n"
+                "id: DEC-003\n"
+                "title: Choose Telemetry Wire Codec\n"
+                "status: pending_decision\n"
+                "evidence_refs: [issue:91]\n"
+                'reopen_triggers: ["Wire bandwidth exceeds 50 kbps"]\n'
+                'anti_specs: ["Never serialize unversioned pickle frames"]\n'
+                "capabilities: [CAP-001]\n"
+                "source_issues: [91]\n"
+                "source_prs: []\n"
+                'default_in_code: "Canonical UTF-8 JSON with strict schema check"\n'
+                "blocking_for: release\n"
+                'options: ["canonical JSON", "CBOR deterministic"]\n'
+                "tracking_issue: 91\n"
+                "---\n\n"
+                "## Context & Evidence\n\n"
+                "Pending codec trade-off tracked in issue 91.\n\n"
+                "## Decision\n\n"
+                "Deferred; JSON default remains active fail-closed.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\n\n"
+                "- Do not use unversioned pickle payloads.\n",
+                encoding="utf-8",
+            )
+
+            # Compile and verify SPEC_INDEX.md + spec_graph.json
+            rc_comp, out_comp = _run_cli(["--repo-root", str(root), "--compile-index", "--json"])
+            self.assertEqual(rc_comp, 0, out_comp)
+            index_md = (root / "spec" / "SPEC_INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("## Pending Decisions & Open Questions", index_md)
+            self.assertIn("OQ-RETRY", index_md)
+            self.assertIn("DEC-001-OQ2", index_md)
+            self.assertIn("DEC-003", index_md)
+            self.assertIn("Canonical UTF-8 JSON with strict schema check", index_md)
+            self.assertIn("https://github.com/acme/repo/issues/77", index_md)
+
+            graph_doc = json.loads((root / "spec" / "spec_graph.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(graph_doc["pending_decisions"]), 3)
+            self.assertEqual(
+                [item["item_id"] for item in graph_doc["pending_decisions"]],
+                ["DEC-001-OQ2", "OQ-RETRY", "DEC-003"],
+            )
+
+            # Freshness passes; mutating a pending decision field invalidates index freshness
+            self.assertTrue(check_index_fresh(root)["ok"])
+            dec3.write_text(
+                dec3.read_text(encoding="utf-8").replace("blocking_for: release", "blocking_for: none"),
+                encoding="utf-8",
+            )
+            self.assertFalse(check_index_fresh(root)["ok"])
+            dec3.write_text(
+                dec3.read_text(encoding="utf-8").replace("blocking_for: none", "blocking_for: release"),
+                encoding="utf-8",
+            )
+            self.assertTrue(check_index_fresh(root)["ok"])
+
+            # --pending-decisions plain & JSON
+            rc_pd, out_pd = _run_cli(["--repo-root", str(root), "--pending-decisions"])
+            self.assertEqual(rc_pd, 0, out_pd)
+            self.assertIn("Pending decisions & open questions (3):", out_pd)
+            self.assertIn("blocking_for=release", out_pd)
+            self.assertIn("blocking_for=field_flight", out_pd)
+            self.assertIn("[tracking_issue: 91]", out_pd)
+
+            rc_pd_j, out_pd_j = _run_cli(["--repo-root", str(root), "--pending-decisions", "--json"])
+            self.assertEqual(rc_pd_j, 0, out_pd_j)
+            pd_payload = json.loads(out_pd_j)["pending_decisions"]
+            self.assertTrue(pd_payload["ok"])
+            self.assertEqual(pd_payload["count"], 3)
+
+            # --fail-on-blocking-decisions release / field_flight (exact milestone match)
+            rc_rel, out_rel = _run_cli(
+                ["--repo-root", str(root), "--fail-on-blocking-decisions", "release", "--json"]
+            )
+            self.assertEqual(rc_rel, 1, out_rel)
+            rel_blk = json.loads(out_rel)["blocking_decisions"]
+            self.assertFalse(rel_blk["ok"])
+            self.assertEqual(rel_blk["count"], 1)
+            self.assertEqual(rel_blk["items"][0]["decision_id"], "DEC-003")
+
+            rc_ff, out_ff = _run_cli(
+                ["--repo-root", str(root), "--fail-on-blocking-decisions", "field_flight"]
+            )
+            self.assertEqual(rc_ff, 1, out_ff)
+            self.assertIn("BLOCKING DECISION (field_flight): DEC-001 (open_question:DEC-001-OQ2)", out_ff)
+            self.assertNotIn("DEC-003", out_ff)
+
+            # Removing blockers clears both gates cleanly
+            dec3.write_text(
+                dec3.read_text(encoding="utf-8").replace("blocking_for: release", "blocking_for: none"),
+                encoding="utf-8",
+            )
+            dec1.write_text(
+                dec1.read_text(encoding="utf-8").replace("blocking_for: field_flight", "blocking_for: none"),
+                encoding="utf-8",
+            )
+            rc_rel_ok, out_rel_ok = _run_cli(
+                ["--repo-root", str(root), "--fail-on-blocking-decisions", "release"]
+            )
+            self.assertEqual(rc_rel_ok, 0, out_rel_ok)
+            self.assertIn("OK: 0 decisions blocking 'release'.", out_rel_ok)
+            rc_ff_ok, out_ff_ok = _run_cli(
+                ["--repo-root", str(root), "--fail-on-blocking-decisions", "field_flight"]
+            )
+            self.assertEqual(rc_ff_ok, 0, out_ff_ok)
+            self.assertIn("OK: 0 decisions blocking 'field_flight'.", out_ff_ok)
+
+    def test_pending_decision_and_open_questions_fail_closed_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=False)
+            cap1 = root / "spec" / "capabilities" / "CAP-001.md"
+            cap1.write_text(
+                cap1.read_text(encoding="utf-8").replace("  - DEC-002\n", "  - DEC-002\n  - DEC-003\n"),
+                encoding="utf-8",
+            )
+
+            # 1. pending_decision missing required anti-bloat fields
+            dec3 = root / "spec" / "decisions" / "DEC-003.md"
+            dec3.write_text(
+                "---\n"
+                "id: DEC-003\n"
+                "title: Missing Fields\n"
+                "status: pending_decision\n"
+                "evidence_refs: [issue:10]\n"
+                'reopen_triggers: ["trigger"]\n'
+                "anti_specs: []\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: [10]\n"
+                "source_prs: []\n"
+                "---\n\n"
+                "## Context & Evidence\nCtx.\n\n"
+                "## Decision\nPending.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            res_missing = validate_spec(root)
+            self.assertFalse(res_missing["ok"])
+            joined_missing = "\n".join(res_missing["errors"])
+            self.assertIn("default_in_code", joined_missing)
+            self.assertIn("blocking_for", joined_missing)
+            self.assertIn("options", joined_missing)
+
+            # 2. Invalid blocking_for, empty default_in_code, empty options, bad tracking_issue
+            dec3.write_text(
+                "---\n"
+                "id: DEC-003\n"
+                "title: Bad Pending Fields\n"
+                "status: pending_decision\n"
+                "evidence_refs: [issue:10]\n"
+                'reopen_triggers: ["trigger"]\n'
+                "anti_specs: []\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: [10]\n"
+                "source_prs: []\n"
+                'default_in_code: ""\n'
+                "blocking_for: maybe\n"
+                "options: []\n"
+                "tracking_issue: ftp://bad.example/1\n"
+                "---\n\n"
+                "## Context & Evidence\nCtx.\n\n"
+                "## Decision\nPending.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            res_bad = validate_spec(root)
+            self.assertFalse(res_bad["ok"])
+            joined_bad = "\n".join(res_bad["errors"])
+            self.assertIn("default_in_code", joined_bad)
+            self.assertIn("Invalid blocking_for 'maybe'", joined_bad)
+            self.assertIn("'options' must be a non-empty list", joined_bad)
+            self.assertIn("tracking_issue", joined_bad)
+
+            # 3. Invalid open_questions entries (unknown key, dup id, missing fields, bad tracking_issue)
+            dec3.write_text(
+                "---\n"
+                "id: DEC-003\n"
+                "title: Bad Open Questions\n"
+                "status: accepted\n"
+                "evidence_refs: [issue:10]\n"
+                'reopen_triggers: ["trigger"]\n'
+                "anti_specs: []\n"
+                "capabilities: [CAP-001]\n"
+                "source_issues: [10]\n"
+                "source_prs: []\n"
+                "open_questions:\n"
+                "  - id: DUP-1\n"
+                '    question: "First?"\n'
+                '    default_in_code: "off"\n'
+                "    blocking_for: none\n"
+                '    options: ["off", "on"]\n'
+                "    tracking_issue: 0\n"
+                "  - id: DUP-1\n"
+                '    question: ""\n'
+                '    default_in_code: ""\n'
+                "    blocking_for: invalid_gate\n"
+                "    options: []\n"
+                "  - id: BAD-KEY\n"
+                "    extra_key: nope\n"
+                "---\n\n"
+                "## Context & Evidence\nCtx.\n\n"
+                "## Decision\nAccepted with open questions.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            res_oq = validate_spec(root)
+            self.assertFalse(res_oq["ok"])
+            joined_oq = "\n".join(res_oq["errors"])
+            self.assertIn("duplicate open_question id 'DUP-1'", joined_oq)
+            self.assertIn("integer issue ID must be > 0", joined_oq)
+            self.assertIn("Field 'question' must be a non-empty string", joined_oq)
+            self.assertIn("Invalid blocking_for 'invalid_gate'", joined_oq)
+            self.assertIn("unknown key(s) ['extra_key']", joined_oq)
+
+            # 4. Non-list open_questions fails closed
+            dec3.write_text(
+                dec3.read_text(encoding="utf-8").split("open_questions:")[0]
+                + 'open_questions: "not-a-list"\n---\n\n'
+                "## Context & Evidence\nCtx.\n\n"
+                "## Decision\nAccepted.\n\n"
+                "## Anti-Specs (Do Not Rebuild)\nNone.\n",
+                encoding="utf-8",
+            )
+            res_nonlist = validate_spec(root)
+            self.assertFalse(res_nonlist["ok"])
+            self.assertIn("'open_questions' must be a list of objects", "\n".join(res_nonlist["errors"]))
+
+    def test_yaml_subset_parser_mapping_list_edge_cases(self) -> None:
+        # Valid scalar refs with colons (run:, https://) remain plain scalars
+        parsed = parse_yaml_subset_frontmatter(
+            "---\n"
+            "evidence_refs:\n"
+            "  - run:abc123\n"
+            "  - https://github.com/acme/repo/issues/5\n"
+            "open_questions:\n"
+            "  - id: OQ-1\n"
+            '    options: ["a", "b"]\n'
+            "---\n",
+            source="ok.md",
+        )
+        self.assertEqual(parsed.frontmatter["evidence_refs"], ["run:abc123", "https://github.com/acme/repo/issues/5"])
+        self.assertEqual(parsed.frontmatter["open_questions"], [{"id": "OQ-1", "options": ["a", "b"]}])
+
+        # Reject mixed scalar & mapping, duplicate key in item, bad indentation, and tab indentation
+        for bad in (
+            "---\nitems:\n  - scalar\n  - id: OQ-1\n---\n",
+            "---\nitems:\n  - id: OQ-1\n    id: OQ-2\n---\n",
+            "---\nitems:\n  - id: OQ-1\n      bad: indent\n---\n",
+            "---\nitems:\n  - id: OQ-1\n\tbad: tab\n---\n",
+            "---\nitems:\n  - id: OQ-1\n    options:\n      - a\n        extra: nested\n---\n",
+        ):
+            with self.assertRaises(SpecGuardError):
+                parse_yaml_subset_frontmatter(bad, source="bad.md")
+
 
 if __name__ == "__main__":
     unittest.main()

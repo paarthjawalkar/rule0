@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from urllib.parse import urlparse
 
 sys.dont_write_bytecode = True
 
@@ -52,8 +53,28 @@ VALID_DECISION_STATUSES: frozenset[str] = frozenset(
     {
         "accepted",
         "provisional_pending_field_test",
+        "pending_decision",
         "superseded",
         "rejected",
+    }
+)
+
+VALID_BLOCKING_FOR: frozenset[str] = frozenset(
+    {
+        "none",
+        "field_flight",
+        "release",
+    }
+)
+
+VALID_OPEN_QUESTION_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "question",
+        "default_in_code",
+        "blocking_for",
+        "options",
+        "tracking_issue",
     }
 )
 
@@ -119,6 +140,7 @@ NODE_REQUIRED_KEYS: Tuple[str, ...] = (
 )
 
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_YAML_MAP_ENTRY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*)|\s*)$")
 _INT_RE = re.compile(r"^-?[0-9]+$")
 _FLOAT_RE = re.compile(r"^-?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _HASH_DIGITS_RE = re.compile(r"^#[0-9]+$")
@@ -309,8 +331,111 @@ def _extract_h2_headings(body: str) -> Tuple[str, ...]:
     return tuple(headings)
 
 
+def _parse_flat_block_list(
+    fm_lines: Sequence[str],
+    start_idx: int,
+    *,
+    min_indent: int,
+    key: str,
+    source: str,
+) -> Tuple[List[Any], int]:
+    """Parse a flat `- scalar` block list whose lines are indented at least ``min_indent`` spaces."""
+    items: List[Any] = []
+    idx = start_idx
+    while idx < len(fm_lines):
+        sub_line = fm_lines[idx]
+        sub_no = idx + 2
+        if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
+            raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
+        sub_stripped = sub_line.strip()
+        if not sub_stripped or sub_stripped.startswith("#"):
+            idx += 1
+            continue
+        sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
+        if sub_indent < min_indent:
+            break
+        if sub_stripped.startswith("- "):
+            item_raw = sub_stripped[2:].strip()
+            if not item_raw:
+                raise SpecGuardError(f"{source}:{sub_no}: Empty block list item for key {key!r}")
+            items.append(_parse_yaml_scalar(item_raw, source=source, line_no=sub_no))
+            idx += 1
+            continue
+        if sub_stripped == "-":
+            raise SpecGuardError(f"{source}:{sub_no}: Empty block list item '-' for key {key!r}")
+        raise SpecGuardError(
+            f"{source}:{sub_no}: Nested mappings/blocks are unsupported under {key!r}: {sub_line!r}"
+        )
+    if not items:
+        raise SpecGuardError(f"{source}:{start_idx + 1}: Key {key!r} has empty value and no '- item' list")
+    return items, idx
+
+
+def _parse_mapping_list_item(
+    fm_lines: Sequence[str],
+    idx: int,
+    *,
+    dash_indent: int,
+    first_key: str,
+    first_val_raw: str,
+    key_indent: int,
+    parent_key: str,
+    source: str,
+) -> Tuple[Dict[str, Any], int]:
+    """Parse a single `- key: value` flat mapping item inside a YAML-subset block list."""
+    item_dict: Dict[str, Any] = {}
+
+    def _assign_entry(entry_key: str, entry_val_raw: str, cur_idx: int) -> int:
+        line_no = cur_idx + 2
+        if entry_key in item_dict:
+            raise SpecGuardError(
+                f"{source}:{line_no}: Duplicate key {entry_key!r} inside list item for {parent_key!r}"
+            )
+        val_nc = _strip_inline_comment(entry_val_raw).strip()
+        if val_nc == "":
+            sub_items, next_idx = _parse_flat_block_list(
+                fm_lines,
+                cur_idx + 1,
+                min_indent=key_indent + 1,
+                key=f"{parent_key}.{entry_key}",
+                source=source,
+            )
+            item_dict[entry_key] = sub_items
+            return next_idx
+        if val_nc.startswith("["):
+            item_dict[entry_key] = _parse_inline_list(entry_val_raw, source=source, line_no=line_no)
+        else:
+            item_dict[entry_key] = _parse_yaml_scalar(entry_val_raw, source=source, line_no=line_no)
+        return cur_idx + 1
+
+    idx = _assign_entry(first_key, first_val_raw, idx)
+    while idx < len(fm_lines):
+        sub_line = fm_lines[idx]
+        sub_no = idx + 2
+        if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
+            raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
+        sub_stripped = sub_line.strip()
+        if not sub_stripped or sub_stripped.startswith("#"):
+            idx += 1
+            continue
+        sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
+        if sub_indent <= dash_indent:
+            break
+        if sub_indent != key_indent:
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Unexpected indentation in mapping item for {parent_key!r}: {sub_line!r}"
+            )
+        entry_match = _YAML_MAP_ENTRY_RE.match(sub_stripped)
+        if not entry_match:
+            raise SpecGuardError(
+                f"{source}:{sub_no}: Expected 'key: value' inside mapping item for {parent_key!r}: {sub_line!r}"
+            )
+        idx = _assign_entry(entry_match.group(1), entry_match.group(2) or "", idx)
+    return item_dict, idx
+
+
 def parse_yaml_subset_frontmatter(text: str, *, source: str = "<markdown>") -> ParsedMarkdownSpec:
-    """Parse strict YAML-subset frontmatter (`key: scalar` or flat list) from a Markdown document."""
+    """Parse strict YAML-subset frontmatter (flat scalars, lists, and lists of flat mappings)."""
     cleaned = text[1:] if text.startswith("\ufeff") else text
     lines = cleaned.splitlines()
     if not lines or lines[0].rstrip() != "---":
@@ -352,6 +477,8 @@ def parse_yaml_subset_frontmatter(text: str, *, source: str = "<markdown>") -> P
         val_no_comment = _strip_inline_comment(val_raw).strip()
         if val_no_comment == "":
             items: List[Any] = []
+            saw_mapping = False
+            saw_scalar = False
             idx += 1
             while idx < len(fm_lines):
                 sub_line = fm_lines[idx]
@@ -363,9 +490,37 @@ def parse_yaml_subset_frontmatter(text: str, *, source: str = "<markdown>") -> P
                     idx += 1
                     continue
                 if sub_stripped.startswith("- "):
-                    item_raw = sub_stripped[2:].strip()
+                    after_dash = sub_stripped[2:]
+                    item_raw = after_dash.strip()
                     if not item_raw:
                         raise SpecGuardError(f"{source}:{sub_no}: Empty block list item for key {key!r}")
+                    map_match = _YAML_MAP_ENTRY_RE.match(item_raw)
+                    if map_match:
+                        if saw_scalar:
+                            raise SpecGuardError(
+                                f"{source}:{sub_no}: Cannot mix scalar and mapping items under list key {key!r}"
+                            )
+                        saw_mapping = True
+                        dash_indent = len(sub_line) - len(sub_line.lstrip(" "))
+                        lead_after_dash = len(after_dash) - len(after_dash.lstrip(" "))
+                        key_indent = dash_indent + 2 + lead_after_dash
+                        item_dict, idx = _parse_mapping_list_item(
+                            fm_lines,
+                            idx,
+                            dash_indent=dash_indent,
+                            first_key=map_match.group(1),
+                            first_val_raw=map_match.group(2) or "",
+                            key_indent=key_indent,
+                            parent_key=key,
+                            source=source,
+                        )
+                        items.append(item_dict)
+                        continue
+                    if saw_mapping:
+                        raise SpecGuardError(
+                            f"{source}:{sub_no}: Cannot mix mapping and scalar items under list key {key!r}"
+                        )
+                    saw_scalar = True
                     items.append(_parse_yaml_scalar(item_raw, source=source, line_no=sub_no))
                     idx += 1
                     continue
@@ -836,6 +991,198 @@ def _validate_decision_evidence_refs(
             )
 
 
+def _validate_tracking_issue(val: Any, *, field: str, source: str) -> str:
+    if isinstance(val, bool):
+        raise SpecGuardError(f"{source}: Field {field!r} cannot be a boolean")
+    if isinstance(val, int):
+        if val <= 0:
+            raise SpecGuardError(f"{source}: Field {field!r} integer issue ID must be > 0, got {val}")
+        return str(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise SpecGuardError(f"{source}: Field {field!r} must be a non-empty issue number or http(s) URL")
+        if _ISSUE_OR_PR_REF_RE.match(s):
+            return s[1:] if _HASH_DIGITS_RE.match(s) else s
+        parsed = urlparse(s)
+        if parsed.scheme in ("http", "https") and parsed.netloc and not any(ch.isspace() for ch in s):
+            return s
+        raise SpecGuardError(
+            f"{source}: Field {field!r} must be a positive issue ID, owner/repo#N, or http(s) URL, got {val!r}"
+        )
+    raise SpecGuardError(f"{source}: Field {field!r} must be a positive integer or string, got {type(val).__name__}")
+
+
+def _validate_blocking_for(val: Any, *, field: str, source: str) -> str:
+    s = _require_nonempty_str(val, field=field, source=source)
+    if s not in VALID_BLOCKING_FOR:
+        raise SpecGuardError(f"{source}: Invalid {field} {s!r}; allowed={sorted(VALID_BLOCKING_FOR)}")
+    return s
+
+
+def _validate_decision_pending_fields(
+    fm: Mapping[str, Any],
+    *,
+    did: str,
+    rel: str,
+    status: str,
+    errors: List[str],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    extra: Dict[str, Any] = {}
+    is_pending = status == "pending_decision"
+
+    if is_pending or ("default_in_code" in fm and fm["default_in_code"] is not None):
+        if "default_in_code" not in fm:
+            errors.append(f"[Decisions] {rel}: pending_decision requires non-empty 'default_in_code'")
+        else:
+            ok, val = _collect_field(
+                _require_nonempty_str, fm["default_in_code"], field="default_in_code", source=rel, errors=errors, prefix="[Decisions]"
+            )
+            if ok:
+                extra["default_in_code"] = val
+
+    if is_pending or ("blocking_for" in fm and fm["blocking_for"] is not None):
+        if "blocking_for" not in fm:
+            errors.append(
+                f"[Decisions] {rel}: pending_decision requires 'blocking_for' in {sorted(VALID_BLOCKING_FOR)}"
+            )
+        else:
+            ok, val = _collect_field(
+                _validate_blocking_for, fm["blocking_for"], field="blocking_for", source=rel, errors=errors, prefix="[Decisions]"
+            )
+            if ok:
+                extra["blocking_for"] = val
+
+    if is_pending or ("options" in fm and fm["options"] is not None):
+        if "options" not in fm:
+            errors.append(f"[Decisions] {rel}: pending_decision requires non-empty 'options' list")
+        else:
+            ok, val = _collect_field(
+                _require_str_list,
+                fm["options"],
+                field="options",
+                source=rel,
+                allow_empty=False,
+                errors=errors,
+                prefix="[Decisions]",
+            )
+            if ok:
+                extra["options"] = val
+
+    if "tracking_issue" in fm and fm["tracking_issue"] is not None:
+        ok, val = _collect_field(
+            _validate_tracking_issue, fm["tracking_issue"], field="tracking_issue", source=rel, errors=errors, prefix="[Decisions]"
+        )
+        if ok:
+            extra["tracking_issue"] = val
+
+    open_questions: List[Dict[str, Any]] = []
+    if "open_questions" in fm:
+        raw_oqs = fm["open_questions"]
+        if not isinstance(raw_oqs, list):
+            errors.append(f"[Decisions] {rel}: Field 'open_questions' must be a list of objects")
+        else:
+            seen_oq_ids: Set[str] = set()
+            for idx, raw_oq in enumerate(raw_oqs):
+                oq_src = f"{rel}:open_questions[{idx}]"
+                if not isinstance(raw_oq, dict):
+                    errors.append(f"[Decisions] {oq_src}: entry must be a mapping object")
+                    continue
+                unknown = sorted(set(raw_oq.keys()) - VALID_OPEN_QUESTION_KEYS)
+                if unknown:
+                    errors.append(f"[Decisions] {oq_src}: unknown key(s) {unknown}")
+                    continue
+
+                if "id" in raw_oq:
+                    ok_id, oq_id = _collect_field(
+                        _require_nonempty_str, raw_oq["id"], field="id", source=oq_src, errors=errors, prefix="[Decisions]", default=""
+                    )
+                else:
+                    ok_id, oq_id = True, f"{did}-OQ{idx + 1}"
+                if ok_id and oq_id in seen_oq_ids:
+                    errors.append(f"[Decisions] {oq_src}: duplicate open_question id {oq_id!r}")
+                    ok_id = False
+                elif ok_id:
+                    seen_oq_ids.add(oq_id)
+
+                if "question" not in raw_oq:
+                    errors.append(f"[Decisions] {oq_src}: missing required field 'question'")
+                    ok_q, question = False, ""
+                else:
+                    ok_q, question = _collect_field(
+                        _require_nonempty_str, raw_oq["question"], field="question", source=oq_src, errors=errors, prefix="[Decisions]", default=""
+                    )
+
+                if "default_in_code" not in raw_oq:
+                    errors.append(f"[Decisions] {oq_src}: missing required field 'default_in_code'")
+                    ok_def, default_in_code = False, ""
+                else:
+                    ok_def, default_in_code = _collect_field(
+                        _require_nonempty_str,
+                        raw_oq["default_in_code"],
+                        field="default_in_code",
+                        source=oq_src,
+                        errors=errors,
+                        prefix="[Decisions]",
+                        default="",
+                    )
+
+                if "blocking_for" not in raw_oq:
+                    errors.append(f"[Decisions] {oq_src}: missing required field 'blocking_for'")
+                    ok_blk, blocking_for = False, ""
+                else:
+                    ok_blk, blocking_for = _collect_field(
+                        _validate_blocking_for,
+                        raw_oq["blocking_for"],
+                        field="blocking_for",
+                        source=oq_src,
+                        errors=errors,
+                        prefix="[Decisions]",
+                        default="",
+                    )
+
+                if "options" not in raw_oq:
+                    errors.append(f"[Decisions] {oq_src}: missing required field 'options'")
+                    ok_opts, options = False, []
+                else:
+                    ok_opts, options = _collect_field(
+                        _require_str_list,
+                        raw_oq["options"],
+                        field="options",
+                        source=oq_src,
+                        allow_empty=False,
+                        errors=errors,
+                        prefix="[Decisions]",
+                        default=[],
+                    )
+
+                tracking_issue: Optional[str] = None
+                ok_ti = True
+                if "tracking_issue" in raw_oq and raw_oq["tracking_issue"] is not None:
+                    ok_ti, tracking_issue = _collect_field(
+                        _validate_tracking_issue,
+                        raw_oq["tracking_issue"],
+                        field="tracking_issue",
+                        source=oq_src,
+                        errors=errors,
+                        prefix="[Decisions]",
+                    )
+
+                if all([ok_id, ok_q, ok_def, ok_blk, ok_opts, ok_ti]):
+                    oq_entry: Dict[str, Any] = {
+                        "id": oq_id,
+                        "question": question,
+                        "default_in_code": default_in_code,
+                        "blocking_for": blocking_for,
+                        "options": options,
+                    }
+                    if tracking_issue is not None:
+                        oq_entry["tracking_issue"] = tracking_issue
+                    open_questions.append(oq_entry)
+
+    return extra, open_questions
+
+
 def _validate_decisions(
     spec_path: Path,
     repo_root: Path,
@@ -906,11 +1253,19 @@ def _validate_decisions(
             errors=errors,
         )
 
+        extra_fields, open_questions = _validate_decision_pending_fields(
+            fm,
+            did=did,
+            rel=rel,
+            status=status,
+            errors=errors,
+        )
+
         for req_h in DEC_REQUIRED_HEADINGS:
             if req_h not in parsed.headings:
                 errors.append(f"[Decisions] {rel}: missing required body heading {req_h!r}")
 
-        decs[did] = {
+        dec_entry: Dict[str, Any] = {
             "id": did,
             "path": rel,
             "title": title,
@@ -922,6 +1277,10 @@ def _validate_decisions(
             "source_issues": sorted(set(source_issues)),
             "source_prs": sorted(set(source_prs)),
         }
+        dec_entry.update(extra_fields)
+        if open_questions:
+            dec_entry["open_questions"] = open_questions
+        decs[did] = dec_entry
 
     return decs
 
@@ -1084,6 +1443,42 @@ def _build_coverage(
     }
 
 
+def _collect_pending_decisions(decs: Mapping[str, Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    pending: List[Dict[str, Any]] = []
+    for did in sorted(decs):
+        dec = decs[did]
+        if dec["status"] == "pending_decision":
+            entry: Dict[str, Any] = {
+                "kind": "pending_decision",
+                "decision_id": did,
+                "item_id": did,
+                "path": dec["path"],
+                "summary": dec["title"],
+                "default_in_code": dec.get("default_in_code", ""),
+                "blocking_for": dec.get("blocking_for", "none"),
+                "options": list(dec.get("options") or ()),
+            }
+            if dec.get("tracking_issue") is not None:
+                entry["tracking_issue"] = dec["tracking_issue"]
+            pending.append(entry)
+        for oq in dec.get("open_questions") or ():
+            oq_entry: Dict[str, Any] = {
+                "kind": "open_question",
+                "decision_id": did,
+                "item_id": oq["id"],
+                "path": dec["path"],
+                "summary": oq["question"],
+                "default_in_code": oq["default_in_code"],
+                "blocking_for": oq["blocking_for"],
+                "options": list(oq["options"]),
+            }
+            if oq.get("tracking_issue") is not None:
+                oq_entry["tracking_issue"] = oq["tracking_issue"]
+            pending.append(oq_entry)
+    pending.sort(key=lambda item: (item["decision_id"], item["kind"], item["item_id"]))
+    return pending
+
+
 def validate_spec(
     repo_root: Path,
     *,
@@ -1159,6 +1554,7 @@ def validate_spec(
 
     _validate_cross_links(nodes_by_id, caps, decs, errors)
     coverage = _build_coverage(caps, decs)
+    pending_decisions = _collect_pending_decisions(decs)
 
     return {
         "ok": not errors,
@@ -1171,6 +1567,7 @@ def validate_spec(
         "decisions": {k: decs[k] for k in sorted(decs)},
         "contracts": sorted(contracts),
         "coverage": coverage,
+        "pending_decisions": pending_decisions,
     }
 
 
@@ -1189,6 +1586,7 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
     decisions = [validated["decisions"][k] for k in sorted(validated["decisions"])]
     contracts = list(validated["contracts"])
     coverage = validated["coverage"]
+    pending_decisions = list(validated.get("pending_decisions") or ())
 
     anti_specs: List[Dict[str, str]] = []
     for dec in decisions:
@@ -1205,6 +1603,7 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
         "decisions": decisions,
         "contracts": contracts,
         "anti_specs": anti_specs,
+        "pending_decisions": pending_decisions,
         "coverage": coverage,
     }
     graph_json = json.dumps(graph_payload, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
@@ -1275,6 +1674,29 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
             f"{_md_cell(', '.join(dec['capabilities']) or '-')} | "
             f"{_md_cell(', '.join(dec['evidence_refs']))} | "
             f"{_md_cell('; '.join(dec['reopen_triggers']))} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Pending Decisions & Open Questions",
+            "",
+            "| Decision ID | Kind | Item | Blocking For | Default In Code | Options | Tracking Issue |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for item in pending_decisions:
+        tracking = _md_cell(str(item.get("tracking_issue") or "-"))
+        item_label = (
+            f"{item['item_id']}: {item['summary']}"
+            if item["kind"] == "open_question"
+            else item["summary"]
+        )
+        lines.append(
+            f"| `{_md_cell(item['decision_id'])}` | `{_md_cell(item['kind'])}` | "
+            f"{_md_cell(item_label)} | `{_md_cell(item['blocking_for'])}` | "
+            f"{_md_cell(item['default_in_code'])} | "
+            f"{_md_cell('; '.join(item['options']))} | {tracking} |"
         )
 
     lines.extend(
@@ -1726,6 +2148,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="With --check-module-coverage, also fail closed if any module matches > 1 node in system_graph.json",
     )
     parser.add_argument("--coverage-report", action="store_true", help="Report reconstructed source_issues/source_prs")
+    parser.add_argument(
+        "--pending-decisions",
+        action="store_true",
+        help="List unresolved pending_decision ADRs and open_questions with active defaults and blocking_for",
+    )
+    parser.add_argument(
+        "--fail-on-blocking-decisions",
+        choices=("field_flight", "release"),
+        default=None,
+        help="Fail closed (exit 1) if any pending_decision or open_question has blocking_for equal to the given milestone",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
 
@@ -1740,11 +2173,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.coverage_report,
             args.check_graph_imports,
             args.check_module_coverage,
+            args.pending_decisions,
+            args.fail_on_blocking_decisions is not None,
         ]
     ):
         parser.error(
             "Specify at least one action: --check, --compile-index, --check-index-fresh, "
-            "--coverage-report, --check-graph-imports, or --check-module-coverage"
+            "--coverage-report, --check-graph-imports, --check-module-coverage, "
+            "--pending-decisions, or --fail-on-blocking-decisions"
         )
 
     root = Path(args.repo_root).resolve()
@@ -1753,7 +2189,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     exit_code = 0
     json_payload: Dict[str, Any] = {"ok": True}
 
-    if args.check or args.coverage_report:
+    if args.check or args.coverage_report or args.pending_decisions or args.fail_on_blocking_decisions is not None:
         res = validate_spec(
             root,
             spec_dir=eff_spec_dir,
@@ -1774,6 +2210,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "capabilities": len(res.get("capabilities", {})),
                         "decisions": len(res.get("decisions", {})),
                         "contracts": len(res.get("contracts", [])),
+                        "pending_decisions": len(res.get("pending_decisions", [])),
                     },
                 }
             else:
@@ -1798,6 +2235,60 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"Coverage: {cov['issue_count']} source_issues {cov['source_issues']}, "
                     f"{cov['pr_count']} source_prs {cov['source_prs']}"
                 )
+
+        if args.pending_decisions:
+            pending = list(res.get("pending_decisions") or ())
+            if args.json:
+                json_payload["pending_decisions"] = {
+                    "ok": res["ok"],
+                    "errors": res["errors"],
+                    "count": len(pending),
+                    "items": pending,
+                }
+            else:
+                if not res["ok"] and not args.check:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                if not pending:
+                    print("OK: 0 pending decisions or open questions.")
+                else:
+                    print(f"Pending decisions & open questions ({len(pending)}):")
+                    for item in pending:
+                        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
+                        print(
+                            f"- {item['decision_id']} ({item['kind']}:{item['item_id']}) "
+                            f"[blocking_for={item['blocking_for']}] {item['summary']} "
+                            f"| default_in_code: {item['default_in_code']} "
+                            f"| options: {'; '.join(item['options'])}{ti}"
+                        )
+
+        if args.fail_on_blocking_decisions is not None:
+            target = args.fail_on_blocking_decisions
+            pending = list(res.get("pending_decisions") or ())
+            blockers = [item for item in pending if item.get("blocking_for") == target]
+            if blockers:
+                exit_code = 1
+            if args.json:
+                json_payload["blocking_decisions"] = {
+                    "ok": res["ok"] and not blockers,
+                    "blocking_for": target,
+                    "count": len(blockers),
+                    "items": blockers,
+                }
+            else:
+                if not res["ok"] and not args.check and not args.pending_decisions:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                if not blockers:
+                    print(f"OK: 0 decisions blocking '{target}'.")
+                else:
+                    for item in blockers:
+                        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
+                        print(
+                            f"BLOCKING DECISION ({target}): {item['decision_id']} "
+                            f"({item['kind']}:{item['item_id']}) {item['summary']} "
+                            f"| default_in_code: {item['default_in_code']}{ti}"
+                        )
 
     if args.compile_index:
         comp = compile_index(
