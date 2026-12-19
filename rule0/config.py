@@ -83,6 +83,8 @@ VALID_RATCHET_CATEGORIES: Tuple[str, ...] = (
     "runtime_airgap",
 )
 
+DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS: Tuple[str, ...] = ("**/__init__.py",)
+
 
 class ConfigError(ValueError):
     """Raised fail-closed when a repository's Rule 0 configuration is invalid or unreadable."""
@@ -221,6 +223,10 @@ class SpecConfig:
     spec_dir: str = "spec"
     ledger_paths: Tuple[str, ...] = ()
     enforce_graph_imports: bool = False
+    enforce_module_coverage: bool = False
+    enforce_unique_module_ownership: bool = False
+    module_coverage_ignore_globs: Tuple[str, ...] = DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS
+    require_spec_touch_on_new_module: bool = False
 
 
 @dataclass(frozen=True)
@@ -340,6 +346,10 @@ _KNOWN_SPEC_KEYS = frozenset(
         "spec_dir",
         "ledger_paths",
         "enforce_graph_imports",
+        "enforce_module_coverage",
+        "enforce_unique_module_ownership",
+        "module_coverage_ignore_globs",
+        "require_spec_touch_on_new_module",
     }
 )
 
@@ -663,6 +673,24 @@ def _parse_spec_section(raw: Mapping[str, Any]) -> SpecConfig:
         enforce_graph_imports=_require_bool(raw["enforce_graph_imports"], "spec.enforce_graph_imports")
         if "enforce_graph_imports" in raw
         else defaults.enforce_graph_imports,
+        enforce_module_coverage=_require_bool(raw["enforce_module_coverage"], "spec.enforce_module_coverage")
+        if "enforce_module_coverage" in raw
+        else defaults.enforce_module_coverage,
+        enforce_unique_module_ownership=_require_bool(
+            raw["enforce_unique_module_ownership"], "spec.enforce_unique_module_ownership"
+        )
+        if "enforce_unique_module_ownership" in raw
+        else defaults.enforce_unique_module_ownership,
+        module_coverage_ignore_globs=_require_str_tuple(
+            raw["module_coverage_ignore_globs"], "spec.module_coverage_ignore_globs"
+        )
+        if "module_coverage_ignore_globs" in raw
+        else defaults.module_coverage_ignore_globs,
+        require_spec_touch_on_new_module=_require_bool(
+            raw["require_spec_touch_on_new_module"], "spec.require_spec_touch_on_new_module"
+        )
+        if "require_spec_touch_on_new_module" in raw
+        else defaults.require_spec_touch_on_new_module,
     )
 
 

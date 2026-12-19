@@ -519,6 +519,150 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             self.assertEqual(cache_file.stat().st_ino, first_inode)
             self.assertEqual(cache_file.stat().st_mtime_ns, first_mtime)
 
+    def test_new_module_spec_touch_diff_gate_profile_a(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / "scripts").mkdir()
+            (root / "spec" / "architecture").mkdir(parents=True)
+            (root / "spec" / "capabilities").mkdir(parents=True)
+            (root / "spec" / "contracts").mkdir(parents=True)
+            (root / "spec" / "decisions").mkdir(parents=True)
+            (root / "spec" / "schemas").mkdir(parents=True)
+            (root / "src" / "existing.py").write_text("V = 1\n", encoding="utf-8")
+            graph_file = root / "spec" / "architecture" / "system_graph.json"
+            graph_file.write_text('{"nodes": []}\n', encoding="utf-8")
+            cap_file = root / "spec" / "capabilities" / "CAP-001.md"
+            cap_file.write_text("# CAP-001\n", encoding="utf-8")
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src", "scripts"], "strict_src_dirs": ["src"]},
+                        "spec": {"spec_dir": "spec", "require_spec_touch_on_new_module": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "init")
+
+            # Default false: adding new strict_src module without spec touch passes
+            new_mod = root / "src" / "feature.py"
+            new_mod.write_text("F = 1\n", encoding="utf-8")
+            self.assertEqual(audit_diff_rule0_invariants(root, base_ref="HEAD"), [])
+
+            # Enable gate
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src", "scripts"], "strict_src_dirs": ["src"]},
+                        "spec": {"spec_dir": "spec", "require_spec_touch_on_new_module": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "enable gate")
+            # Remove src/feature.py cleanly on a fresh branch commit for crisp assertions
+            new_mod.unlink()
+            _git_commit_all(root, "baseline without feature")
+
+            # Modifying existing strict_src module, adding __init__.py, or adding scripts/ helper passes
+            (root / "src" / "existing.py").write_text("V = 2\n", encoding="utf-8")
+            (root / "src" / "sub").mkdir()
+            (root / "src" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "scripts" / "helper.py").write_text("H = 1\n", encoding="utf-8")
+            self.assertEqual(audit_diff_rule0_invariants(root, base_ref="HEAD"), [])
+
+            # Untracked new strict_src module without spec touch fails closed
+            new_mod.write_text("F = 1\n", encoding="utf-8")
+            v_both = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertTrue(any("[Diff SpecDrift]" in v and "system_graph.json" in v and "capabilities/" in v for v in v_both))
+
+            # Tracked (staged) new strict_src module without spec touch also fails closed
+            subprocess.run(["git", "-C", str(root), "add", "src/feature.py"], check=True, capture_output=True)
+            v_staged = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertTrue(any("[Diff SpecDrift]" in v and "src/feature.py" in v for v in v_staged))
+
+            # Updating ONLY system_graph.json fails closed (missing spec layer)
+            graph_file.write_text('{"nodes": [{"id": "N1"}]}\n', encoding="utf-8")
+            v_graph_only = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertEqual(len(v_graph_only), 1)
+            self.assertIn("capabilities/", v_graph_only[0])
+            self.assertNotIn("without updating spec/architecture/system_graph.json", v_graph_only[0])
+
+            # Deleting CAP-001.md while updating system_graph.json MUST still fail closed (--diff-filter=ACMR)
+            cap_file.unlink()
+            v_deleted = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertTrue(any("[Diff SpecDrift]" in v for v in v_deleted))
+            subprocess.run(["git", "-C", str(root), "checkout", "--", "spec/capabilities/CAP-001.md"], check=True, capture_output=True)
+
+            # Updating ONLY CAP-002.md fails closed (missing system_graph.json)
+            subprocess.run(["git", "-C", str(root), "checkout", "--", "spec/architecture/system_graph.json"], check=True, capture_output=True)
+            cap2 = root / "spec" / "capabilities" / "CAP-002.md"
+            cap2.write_text("# CAP-002\n", encoding="utf-8")
+            v_cap_only = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertEqual(len(v_cap_only), 1)
+            self.assertIn("without updating spec/architecture/system_graph.json", v_cap_only[0])
+
+            # Updating system_graph.json AND any one of capabilities/, contracts/, decisions/, schemas/ passes
+            graph_file.write_text('{"nodes": [{"id": "N1"}]}\n', encoding="utf-8")
+            for layer_rel in (
+                "spec/capabilities/CAP-002.md",
+                "spec/contracts/CONTRACT-001.md",
+                "spec/decisions/DEC-001.md",
+                "spec/schemas/payload.schema.json",
+            ):
+                lp = root / layer_rel
+                lp.write_text("ok\n", encoding="utf-8")
+                self.assertEqual(audit_diff_rule0_invariants(root, base_ref="HEAD"), [], f"failed for {layer_rel}")
+                lp.unlink()
+
+    def test_new_module_spec_touch_diff_gate_profile_b_custom_spec_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / "backend" / "app").mkdir(parents=True)
+            (root / "docs" / "spec" / "architecture").mkdir(parents=True)
+            (root / "docs" / "spec" / "contracts").mkdir(parents=True)
+            (root / "backend" / "app" / "main.py").write_text("APP = 1\n", encoding="utf-8")
+            (root / "docs" / "spec" / "architecture" / "system_graph.json").write_text('{"nodes": []}\n', encoding="utf-8")
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["backend/app"], "strict_src_dirs": ["backend/app"]},
+                        "spec": {"spec_dir": "docs/spec", "require_spec_touch_on_new_module": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _git_commit_all(root, "monorepo init")
+
+            # Add new module on a branch and commit against base ref
+            base_sha = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            (root / "backend" / "app" / "billing.py").write_text("BILL = 1\n", encoding="utf-8")
+            _git_commit_all(root, "add billing")
+
+            v_miss = audit_diff_rule0_invariants(root, base_ref=base_sha)
+            self.assertTrue(any("[Diff SpecDrift]" in v and "docs/spec/architecture/system_graph.json" in v for v in v_miss))
+
+            (root / "docs" / "spec" / "architecture" / "system_graph.json").write_text(
+                '{"nodes": [{"id": "BILLING"}]}\n', encoding="utf-8"
+            )
+            (root / "docs" / "spec" / "contracts" / "CONTRACT-BILLING.md").write_text("# Contract\n", encoding="utf-8")
+            _git_commit_all(root, "update docs/spec")
+            self.assertEqual(audit_diff_rule0_invariants(root, base_ref=base_sha), [])
+
 
 if __name__ == "__main__":
     unittest.main()

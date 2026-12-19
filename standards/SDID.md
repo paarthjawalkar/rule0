@@ -48,7 +48,7 @@ spec/
   - `tier` (allowlist: `core`, `domain`, `service`, `adapter`, `interface`, `runtime`, `infra`, `data`, `eval`, `tooling`)
   - `purpose` (non-empty string)
   - `depends_on` (list of node IDs), `forbidden_deps` (list of node IDs), `capabilities` (list of `CAP-*` IDs)
-  - `module_globs` *(optional list of repo-relative path globs, e.g. `["backend/app/**"]`)* — bridges `system_graph.json` directly to real Python AST import checking via `rule0/spec.py --check-graph-imports` or `spec.enforce_graph_imports: true` in `.agents/rule0.json` so `forbidden_deps` are enforced automatically on code imports.
+  - `module_globs` *(optional list of repo-relative path globs, e.g. `["backend/app/**"]`)* — bridges `system_graph.json` directly to real Python AST import checking via `rule0/spec.py --check-graph-imports` or `spec.enforce_graph_imports: true` in `.agents/rule0.json` so `forbidden_deps` are enforced automatically on code imports. Also powers module-coverage drift prevention via `--check-module-coverage` (and optional `--disallow-ambiguous-ownership`), controlled in `.agents/rule0.json` by `spec.enforce_module_coverage` (default `false`), `spec.enforce_unique_module_ownership` (default `false`), `spec.module_coverage_ignore_globs` (default `["**/__init__.py"]`), and `spec.require_spec_touch_on_new_module` (default `false`, enforced in `rule0/guard.py --check-diff` so newly added `strict_src_dirs` modules must update `system_graph.json` and at least one of `capabilities/`, `contracts/`, `decisions/`, or `schemas/`).
 - Invariants: no dangling node IDs, no self-edges, no cycles in `depends_on`, no direct or transitive `depends_on` edge reaching any node in `forbidden_deps`, and symmetric `capabilities` links with `CAP-*.md` (`owner_node`).
 
 ### Layer 2 — `spec/schemas/*.schema.json`
@@ -96,7 +96,7 @@ When distilling an existing codebase retroactively into `spec/`, every `CAP-*.md
 ## 5. Cold Clean-Room Rebuild Audit Protocol
 
 Before treating a `spec/` layer as locked:
-1. Run `python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger` (auto-discovering `spec_dir` and `ledger_paths` from `.agents/rule0.json`; add `--check-graph-imports` when nodes declare `module_globs`).
+1. Run `python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --verify-ledger` (auto-discovering `spec_dir` and `ledger_paths` from `.agents/rule0.json`; add `--check-graph-imports` and `--check-module-coverage` when nodes declare `module_globs`).
 2. Dispatch a **cold subagent** with read access **strictly limited to `spec/`** (never `src/`, `frontend/`, `scripts/`, or prior conversation context).
 3. Ask the cold subagent to design a clean-room implementation and test plan from `spec/` alone, listing every ambiguity, missing invariant, implicit threshold, or UI framework assumption.
 4. Resolve every gap inside `spec/` (never in chat-only prose) and re-compile the index.

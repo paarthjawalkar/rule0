@@ -14,9 +14,11 @@ from rule0.ledger import upsert_experiment_run
 from rule0.spec import (
     SpecGuardError,
     audit_spec_graph_imports,
+    audit_spec_module_coverage,
     check_index_fresh,
     compile_index,
     main as spec_guard_main,
+    match_module_glob,
     parse_yaml_subset_frontmatter,
     validate_spec,
 )
@@ -658,6 +660,189 @@ class TestSpecGuard(unittest.TestCase):
             self.assertEqual(rc, 1)
             guard_v = audit_repo_rule0_invariants(root, use_cache=False)
             self.assertTrue(any("[SpecForbiddenImport]" in v for v in guard_v))
+
+    def test_match_module_glob_double_star_slash_semantics(self) -> None:
+        self.assertTrue(match_module_glob("__init__.py", "**/__init__.py"))
+        self.assertTrue(match_module_glob("src/__init__.py", "**/__init__.py"))
+        self.assertTrue(match_module_glob("src/pkg/sub/__init__.py", "**/__init__.py"))
+        self.assertFalse(match_module_glob("src/my__init__.py", "**/__init__.py"))
+        self.assertTrue(match_module_glob("src/foo.py", "src/**/foo*.py"))
+        self.assertTrue(match_module_glob("src/a/b/foo_bar.py", "src/**/foo*.py"))
+        self.assertFalse(match_module_glob("scripts/foo.py", "src/**/foo*.py"))
+        self.assertTrue(match_module_glob("src/api/routes.py", "src/api/**"))
+
+    def test_module_coverage_gate_profile_a_single_package(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=False)
+            (root / ".agents").mkdir(exist_ok=True)
+            (root / "src" / "sub").mkdir(parents=True)
+            (root / "scripts").mkdir(parents=True)
+            (root / "src" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "core.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "scripts" / "tool.py").write_text("Y = 2\n", encoding="utf-8")
+
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            base_graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            cfg_path = root / ".agents" / "rule0.json"
+
+            # Empty module_globs across all nodes MUST still fail closed for strict_src_dirs modules
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src", "scripts"], "strict_src_dirs": ["src"]},
+                        "spec": {"spec_dir": "spec", "enforce_module_coverage": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            empty_v = audit_spec_module_coverage(root)
+            self.assertEqual(len(empty_v), 1)
+            self.assertIn("src/core.py", empty_v[0])
+            # Brownfield default enforce_module_coverage=false keeps guard.py green
+            self.assertEqual(audit_repo_rule0_invariants(root, use_cache=False), [])
+
+            # Register src/core.py; scripts/tool.py and __init__.py are not flagged
+            base_graph["nodes"][0]["module_globs"] = ["src/core.py"]
+            graph_path.write_text(json.dumps(base_graph, indent=2), encoding="utf-8")
+            self.assertEqual(audit_spec_module_coverage(root), [])
+
+            # Disabling default ignore globs flags __init__.py at every depth
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src", "scripts"], "strict_src_dirs": ["src"]},
+                        "spec": {
+                            "spec_dir": "spec",
+                            "enforce_module_coverage": True,
+                            "module_coverage_ignore_globs": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            init_v = audit_spec_module_coverage(root)
+            self.assertTrue(any("src/__init__.py" in v for v in init_v))
+            self.assertTrue(any("src/sub/__init__.py" in v for v in init_v))
+
+            # Restore default ignore globs, add unmapped + custom-ignored modules
+            (root / "src" / "unmapped.py").write_text("Z = 3\n", encoding="utf-8")
+            (root / "src" / "generated_pb2.py").write_text("G = 4\n", encoding="utf-8")
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src", "scripts"], "strict_src_dirs": ["src"]},
+                        "spec": {
+                            "spec_dir": "spec",
+                            "enforce_module_coverage": True,
+                            "module_coverage_ignore_globs": ["**/__init__.py", "**/*_pb2.py"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc, out = _run_cli(["--repo-root", str(root), "--check-module-coverage", "--json"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertFalse(payload["check_module_coverage"]["ok"])
+            viols = payload["check_module_coverage"]["violations"]
+            self.assertEqual(len(viols), 1)
+            self.assertIn("[SpecModuleCoverage]", viols[0])
+            self.assertIn("src/unmapped.py", viols[0])
+
+            # guard.py enforces automatically when spec.enforce_module_coverage is true
+            guard_v = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[SpecModuleCoverage]" in v and "src/unmapped.py" in v for v in guard_v))
+
+            # Ambiguous ownership (>1 node matches) allowed by default, blocked via config or CLI flag
+            (root / "src" / "unmapped.py").unlink()
+            base_graph["nodes"][0]["module_globs"] = ["src/**"]
+            base_graph["nodes"].append(
+                {
+                    "id": "NODE-OVERLAP",
+                    "name": "Overlap Node",
+                    "tier": "service",
+                    "purpose": "Overlaps core.py",
+                    "depends_on": [],
+                    "forbidden_deps": [],
+                    "capabilities": [],
+                    "module_globs": ["src/core.py"],
+                }
+            )
+            graph_path.write_text(json.dumps(base_graph, indent=2), encoding="utf-8")
+            rc_ok, out_ok = _run_cli(["--repo-root", str(root), "--check-module-coverage"])
+            self.assertEqual(rc_ok, 0, out_ok)
+            rc_amb, out_amb = _run_cli(
+                ["--repo-root", str(root), "--check-module-coverage", "--disallow-ambiguous-ownership"]
+            )
+            self.assertEqual(rc_amb, 1)
+            self.assertIn("[SpecAmbiguousModuleOwnership]", out_amb)
+            self.assertIn("src/core.py", out_amb)
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src", "scripts"], "strict_src_dirs": ["src"]},
+                        "spec": {
+                            "spec_dir": "spec",
+                            "enforce_module_coverage": True,
+                            "enforce_unique_module_ownership": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            amb_cfg_v = audit_spec_module_coverage(root)
+            self.assertTrue(any("[SpecAmbiguousModuleOwnership]" in v for v in amb_cfg_v))
+
+            # --disallow-ambiguous-ownership without --check-module-coverage fails via argparse
+            with self.assertRaises(SystemExit) as ctx:
+                spec_guard_main(["--repo-root", str(root), "--disallow-ambiguous-ownership"])
+            self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_module_coverage_gate_profile_b_monorepo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=False)
+            (root / ".agents").mkdir(exist_ok=True)
+            (root / "backend" / "app" / "api").mkdir(parents=True)
+            (root / "backend" / "app" / "workers").mkdir(parents=True)
+            (root / "frontend" / "src").mkdir(parents=True)
+            (root / "backend" / "app" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "backend" / "app" / "api" / "routes.py").write_text("OK = True\n", encoding="utf-8")
+            (root / "backend" / "app" / "workers" / "jobs.py").write_text("JOB = True\n", encoding="utf-8")
+
+            graph_path = root / "spec" / "architecture" / "system_graph.json"
+            graph = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph["nodes"][0]["module_globs"] = ["backend/app/api/**"]
+            graph_path.write_text(json.dumps(graph, indent=2), encoding="utf-8")
+
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["backend/app"],
+                            "strict_src_dirs": ["backend/app"],
+                        },
+                        "spec": {
+                            "spec_dir": "spec",
+                            "enforce_module_coverage": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            viols = audit_spec_module_coverage(root)
+            self.assertEqual(len(viols), 1)
+            self.assertIn("backend/app/workers/jobs.py", viols[0])
+            self.assertNotIn("backend/app/api/routes.py", viols[0])
 
 
 if __name__ == "__main__":

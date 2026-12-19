@@ -1416,7 +1416,19 @@ def check_index_fresh(
     return {"ok": not errors, "errors": errors, "stale_files": stale}
 
 
-def _match_module_glob(rel_posix: str, pattern: str) -> bool:
+def _glob_star_repl(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    if tok == r"\*\*/":
+        return r"(?:[^/]+/)*"
+    if tok == r"\*\*":
+        return r".*"
+    if tok == r"\*":
+        return r"[^/]*"
+    return r"[^/]"
+
+
+def match_module_glob(rel_posix: str, pattern: str) -> bool:
+    """Match a repo-relative POSIX path against a glob pattern (`**/`, `/**`, `*`, `?`)."""
     norm = rel_posix.replace("\\", "/").lstrip("./")
     pat = pattern.replace("\\", "/").strip().lstrip("./")
     if not pat:
@@ -1425,7 +1437,7 @@ def _match_module_glob(rel_posix: str, pattern: str) -> bool:
         prefix = pat[:-3].rstrip("/")
         return norm == prefix or norm.startswith(prefix + "/")
     if "**" in pat:
-        regex = "^" + re.escape(pat).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") + "$"
+        regex = "^" + re.sub(r"\\\*\\\*/|\\\*\\\*|\\\*|\\\?", _glob_star_repl, re.escape(pat)) + "$"
         return bool(re.match(regex, norm))
     return fnmatch.fnmatch(norm, pat)
 
@@ -1507,7 +1519,7 @@ def audit_spec_graph_imports(
     def _matching_nodes(rel_posix: str) -> Set[str]:
         matched: Set[str] = set()
         for nid, globs in node_globs.items():
-            if any(_match_module_glob(rel_posix, g) for g in globs):
+            if any(match_module_glob(rel_posix, g) for g in globs):
                 matched.add(nid)
         return matched
 
@@ -1587,6 +1599,93 @@ def audit_spec_graph_imports(
     return violations
 
 
+def audit_spec_module_coverage(
+    repo_root: Path,
+    *,
+    spec_dir: Optional[str] = None,
+    config: Optional[ProjectConfig] = None,
+    check_ambiguous: Optional[bool] = None,
+) -> List[str]:
+    """Fail closed when source modules under `rule0.strict_src_dirs` lack `system_graph.json` ownership.
+
+    Every `.py` file under `config.rule0.strict_src_dirs` (excluding `spec.module_coverage_ignore_globs`)
+    must match at least one node's `module_globs` in `spec/architecture/system_graph.json`.
+    When `check_ambiguous` (or `config.spec.enforce_unique_module_ownership`) is True, modules matching
+    more than one node also fail closed with `[SpecAmbiguousModuleOwnership]`.
+    """
+    root = Path(repo_root).resolve()
+    cfg = config if config is not None else load_config(root)
+    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    errors: List[str] = []
+
+    try:
+        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="module_coverage")
+    except SpecGuardError as exc:
+        return [f"[SpecModuleCoverage] {exc}"]
+    if not spec_path.is_dir():
+        return [f"[SpecModuleCoverage] Spec directory does not exist: {eff_spec_dir}"]
+
+    spec_rel = spec_path.relative_to(root).as_posix()
+    nodes_by_id = _validate_system_graph(spec_path, root, spec_rel, errors)
+    if errors:
+        return errors
+
+    node_globs: Dict[str, Tuple[str, ...]] = {
+        nid: tuple(nodes_by_id[nid].get("module_globs") or ())
+        for nid in sorted(nodes_by_id)
+        if nodes_by_id[nid].get("module_globs")
+    }
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    seen: Set[Path] = set()
+    py_files: List[Tuple[str, Path]] = []
+    for raw_dir in cfg.rule0.strict_src_dirs:
+        base = (root / raw_dir).resolve()
+        candidates: List[Path] = []
+        if base.is_file() and base.suffix == ".py":
+            candidates.append(base)
+        elif base.is_dir():
+            candidates.extend(_walk_spec_py_files(base, skip_dirs))
+        for fp in candidates:
+            if fp in seen:
+                continue
+            try:
+                rel = fp.relative_to(root).as_posix()
+            except ValueError:
+                errors.append(f"[SpecModuleCoverage] Source file escapes repo_root: {fp}")
+                continue
+            seen.add(fp)
+            py_files.append((rel, fp))
+
+    if errors:
+        return errors
+
+    ignore_globs = cfg.spec.module_coverage_ignore_globs
+    eff_check_ambiguous = (
+        cfg.spec.enforce_unique_module_ownership if check_ambiguous is None else bool(check_ambiguous)
+    )
+
+    violations: List[str] = []
+    for rel, _fp in sorted(py_files, key=lambda item: item[0]):
+        if any(match_module_glob(rel, pat) for pat in ignore_globs):
+            continue
+        matched_nodes = sorted(
+            nid for nid, globs in node_globs.items() if any(match_module_glob(rel, g) for g in globs)
+        )
+        if not matched_nodes:
+            violations.append(
+                f"[SpecModuleCoverage] {rel} matches 0 nodes in {spec_rel}/architecture/system_graph.json "
+                "(register in a node's module_globs or exclude via spec.module_coverage_ignore_globs)"
+            )
+        elif eff_check_ambiguous and len(matched_nodes) > 1:
+            violations.append(
+                f"[SpecAmbiguousModuleOwnership] {rel} matches {len(matched_nodes)} nodes in "
+                f"{spec_rel}/architecture/system_graph.json: {matched_nodes}"
+            )
+
+    return violations
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="rule0 Spec-Driven Iterative Development (SDID) Guard & Index Compiler")
     parser.add_argument("--repo-root", type=str, default=".", help="Target repository root")
@@ -1616,15 +1715,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Enforce system_graph.json forbidden_deps against Python AST imports using node module_globs",
     )
+    parser.add_argument(
+        "--check-module-coverage",
+        action="store_true",
+        help="Fail closed if any source module under rule0.strict_src_dirs matches 0 nodes in system_graph.json",
+    )
+    parser.add_argument(
+        "--disallow-ambiguous-ownership",
+        action="store_true",
+        help="With --check-module-coverage, also fail closed if any module matches > 1 node in system_graph.json",
+    )
     parser.add_argument("--coverage-report", action="store_true", help="Report reconstructed source_issues/source_prs")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
 
+    if args.disallow_ambiguous_ownership and not args.check_module_coverage:
+        parser.error("--disallow-ambiguous-ownership requires --check-module-coverage")
+
     if not any(
-        [args.check, args.compile_index, args.check_index_fresh, args.coverage_report, args.check_graph_imports]
+        [
+            args.check,
+            args.compile_index,
+            args.check_index_fresh,
+            args.coverage_report,
+            args.check_graph_imports,
+            args.check_module_coverage,
+        ]
     ):
         parser.error(
-            "Specify at least one action: --check, --compile-index, --check-index-fresh, --coverage-report, or --check-graph-imports"
+            "Specify at least one action: --check, --compile-index, --check-index-fresh, "
+            "--coverage-report, --check-graph-imports, or --check-module-coverage"
         )
 
     root = Path(args.repo_root).resolve()
@@ -1728,6 +1848,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"OK: 0 spec forbidden_deps import violations in {root}")
             else:
                 for v in gi_violations:
+                    print(f"SPEC VIOLATION: {v}")
+
+    if args.check_module_coverage:
+        mc_violations = audit_spec_module_coverage(
+            root,
+            spec_dir=eff_spec_dir,
+            config=cfg,
+            check_ambiguous=True if args.disallow_ambiguous_ownership else None,
+        )
+        if mc_violations:
+            exit_code = 1
+        if args.json:
+            json_payload["check_module_coverage"] = {"ok": not mc_violations, "violations": mc_violations}
+        else:
+            if not mc_violations:
+                print(f"OK: 0 spec module coverage violations in {root}")
+            else:
+                for v in mc_violations:
                     print(f"SPEC VIOLATION: {v}")
 
     if args.json:

@@ -37,6 +37,11 @@ git log --oneline origin/main..HEAD
 
 ### 3. Verification & Runtime State
 - Confirm `rule0/guard.py --check --check-diff`, cold diff audit, relevant unit/integration tests, and any triggered CI run passed against the latest `HEAD` (flag stale checks after subsequent edits).
+- When `spec` is configured (`.agents/rule0.json` defines `spec` or `spec/` exists), run:
+  ```bash
+  python3 <rule0>/rule0/spec.py --repo-root . --check --check-index-fresh --check-graph-imports --check-module-coverage
+  ```
+  and flag any `strict_src_dirs` modules added since the last `spec/` commit (read-only: `git log -n 1 --format=%H -- <spec_dir>` followed by `git diff --name-only --diff-filter=A <last_spec_commit>..HEAD -- <strict_src_dirs>` plus untracked files).
 - Check lingering background tasks, dev servers, simulators, or temporary indices started during the session.
 
 ---
@@ -63,6 +68,7 @@ git log --oneline origin/main..HEAD
 
 ### 3. Verification & Runtime
 - [ ] / [x] Rule 0, tests & CI on latest HEAD: <summary + CI report URL if run>
+- [ ] / [x] SDID spec & module coverage (if configured): <clean | unmapped/drifted strict_src modules | N/A | UNVERIFIED / AT RISK: error>
 - [ ] / [x] Background tasks, servers & temp resources: <summary or "None">
 
 ### Proposed Actions (Reply to Authorize)

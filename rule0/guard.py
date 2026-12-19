@@ -838,6 +838,11 @@ def audit_repo_rule0_invariants(
 
         violations.extend(audit_spec_graph_imports(root, config=cfg))
 
+    if cfg.spec.enforce_module_coverage:
+        from rule0.spec import audit_spec_module_coverage
+
+        violations.extend(audit_spec_module_coverage(root, config=cfg))
+
     if r0.extra_checks_module:
         try:
             plugin = _load_extra_checks_plugin(root, r0.extra_checks_module)
@@ -896,8 +901,13 @@ def _resolve_diff_base_ref(root: Path, base_ref: Optional[str] = None) -> Option
     return None
 
 
-def _collect_diff_added_python_lines(root: Path, base_ref: Optional[str] = None) -> Dict[str, Set[int]]:
-    eff_base = _resolve_diff_base_ref(root, base_ref=base_ref)
+def _collect_diff_added_python_lines(
+    root: Path,
+    base_ref: Optional[str] = None,
+    *,
+    resolved_base: Optional[str] = None,
+) -> Dict[str, Set[int]]:
+    eff_base = resolved_base if resolved_base is not None else _resolve_diff_base_ref(root, base_ref=base_ref)
     if eff_base is None:
         return {}
     proc = subprocess.run(
@@ -963,6 +973,168 @@ def compute_code_diff_sha256(root: Path, *, config: Optional[ProjectConfig] = No
     return h.hexdigest()
 
 
+def _audit_diff_new_module_spec_touch(
+    root: Path,
+    cfg: ProjectConfig,
+    *,
+    eff_base: Optional[str],
+) -> List[str]:
+    """Fail closed when a diff adds a new `strict_src_dirs` module without updating `spec/`."""
+    from rule0.spec import SpecGuardError, match_module_glob, resolve_inside_root
+
+    try:
+        spec_path = resolve_inside_root(cfg.spec.spec_dir, root, field="spec_dir", source="diff_spec_touch")
+    except SpecGuardError as exc:
+        return [f"[Diff SpecDrift] {exc}"]
+    spec_rel = spec_path.relative_to(root).as_posix()
+
+    if eff_base is not None:
+        added_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=A", eff_base]
+    else:
+        added_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=A"]
+    added_proc = subprocess.run(
+        added_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if added_proc.returncode != 0:
+        raise RuntimeError(f"git diff (added files) failed: {added_proc.stderr.strip()}")
+
+    untracked_proc = subprocess.run(
+        ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if untracked_proc.returncode != 0:
+        raise RuntimeError(f"git ls-files (untracked files) failed: {untracked_proc.stderr.strip()}")
+
+    skip_dirs = set(cfg.rule0.skip_dirs)
+    ignore_globs = cfg.spec.module_coverage_ignore_globs
+    new_strict_modules: Set[str] = set()
+    for raw_line in (*added_proc.stdout.splitlines(), *untracked_proc.stdout.splitlines()):
+        rel = raw_line.strip().replace("\\", "/")
+        if not rel:
+            continue
+        if any(part in skip_dirs for part in Path(rel).parts):
+            continue
+        fp = (root / rel).resolve()
+        if not fp.is_file() or fp.suffix != ".py":
+            continue
+        if not _is_under_any_dir(fp, root, cfg.rule0.strict_src_dirs):
+            continue
+        try:
+            canon_rel = fp.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if any(match_module_glob(canon_rel, pat) for pat in ignore_globs):
+            continue
+        new_strict_modules.add(canon_rel)
+
+    if not new_strict_modules:
+        return []
+
+    if eff_base is not None:
+        spec_cmd = [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMR",
+            eff_base,
+            "--",
+            spec_rel,
+        ]
+    else:
+        spec_cmd = [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=ACMR",
+            "--",
+            spec_rel,
+        ]
+    spec_proc = subprocess.run(
+        spec_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if spec_proc.returncode != 0:
+        raise RuntimeError(f"git diff (spec files) failed: {spec_proc.stderr.strip()}")
+
+    spec_untracked_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            spec_rel,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if spec_untracked_proc.returncode != 0:
+        raise RuntimeError(f"git ls-files (untracked spec files) failed: {spec_untracked_proc.stderr.strip()}")
+
+    spec_touched = {
+        ln.strip().replace("\\", "/").lstrip("./")
+        for ln in (*spec_proc.stdout.splitlines(), *spec_untracked_proc.stdout.splitlines())
+        if ln.strip()
+    }
+    graph_rel = f"{spec_rel}/architecture/system_graph.json"
+    has_graph_touch = graph_rel in spec_touched
+    layer_prefixes = (
+        f"{spec_rel}/capabilities/",
+        f"{spec_rel}/contracts/",
+        f"{spec_rel}/decisions/",
+        f"{spec_rel}/schemas/",
+    )
+    has_layer_touch = any(p.startswith(layer_prefixes) for p in spec_touched)
+    if has_graph_touch and has_layer_touch:
+        return []
+
+    mods_str = ", ".join(sorted(new_strict_modules))
+    layers_desc = (
+        f"{spec_rel}/capabilities/, {spec_rel}/contracts/, "
+        f"{spec_rel}/decisions/, or {spec_rel}/schemas/"
+    )
+    if not has_graph_touch and not has_layer_touch:
+        return [
+            f"[Diff SpecDrift] New strict_src module(s) added ({mods_str}) without updating "
+            f"{graph_rel} AND at least one of {layers_desc}"
+        ]
+    if not has_graph_touch:
+        return [f"[Diff SpecDrift] New strict_src module(s) added ({mods_str}) without updating {graph_rel}"]
+    return [
+        f"[Diff SpecDrift] New strict_src module(s) added ({mods_str}) without updating "
+        f"at least one of {layers_desc}"
+    ]
+
+
 def audit_diff_rule0_invariants(
     repo_root: Path,
     *,
@@ -978,7 +1150,8 @@ def audit_diff_rule0_invariants(
             f"rule0 diff guard requires Python >= {r0.min_python_version[0]}.{r0.min_python_version[1]}; "
             f"running {sys.version_info[0]}.{sys.version_info[1]}."
         )
-    added_map = _collect_diff_added_python_lines(root, base_ref=base_ref)
+    eff_base = _resolve_diff_base_ref(root, base_ref=base_ref)
+    added_map = _collect_diff_added_python_lines(root, base_ref=base_ref, resolved_base=eff_base)
 
     untracked_globs = [f"{d.rstrip('/')}/*.py" for d in r0.scan_dirs] + [
         f"{d.rstrip('/')}/**/*.py" for d in r0.scan_dirs
@@ -1042,6 +1215,9 @@ def audit_diff_rule0_invariants(
                     violations.append(
                         f"[Diff InlineVocab] {rel}:{item['line']} `{item['target']}` has {item['count']} inline strings"
                     )
+
+    if cfg.spec.require_spec_touch_on_new_module:
+        violations.extend(_audit_diff_new_module_spec_touch(root, cfg, eff_base=eff_base))
 
     if r0.extra_checks_module:
         try:
