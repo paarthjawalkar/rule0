@@ -8,6 +8,8 @@ Shared, harness-agnostic standards, Open Agent Skills, pure-stdlib mechanical en
 
 Projects using AI coding agents rapidly accumulate duplicated governance rules, AST guards, PR merge-train tooling, and session checklists that drift apart across repositories. `rule0` extracts the ~80% that is domain-agnostic into one version-pinned repository while keeping each consumer repo's domain layer thin via `.agents/rule0.json` and an optional `scripts/rule0_repo_checks.py` plugin.
 
+It also pairs static enforcement with [**Spec-Driven Iterative Development (SDID)**](#engineering-philosophy-spec-driven-iterative-development-sdid) — a two-stroke workflow where teams explore and measure against real data first, then distill verified architecture, contracts, decisions, and optional FMEA hazards into a mechanically validated `spec/` tree so agents never lose institutional memory or repeat failed experiments.
+
 ## Incremental Adoption (Start Small)
 
 Every `.agents/rule0.json` section and CLI in `rule0/` is independent — adopt only what pays for itself today:
@@ -54,7 +56,7 @@ sh .rule0/enforcement/git-hooks/install_hooks.sh
 
 #### Alternative — Install via `pip` / `uvx` (No Submodule)
 
-If your team prefers avoiding Git submodules, install the console scripts (`rule0-guard`, `rule0-spec`, `rule0-ledger`, `rule0-split-audit`, `rule0-queue`, `rule0-train`, `rule0-worktree`, `rule0-bootstrap`) directly from the pinned tag:
+If your team prefers avoiding Git submodules, install the console scripts (`rule0-guard`, `rule0-test-audit`, `rule0-spec`, `rule0-ledger`, `rule0-split-audit`, `rule0-queue`, `rule0-train`, `rule0-worktree`, `rule0-bootstrap`) directly from the pinned tag:
 
 ```bash
 pip install "git+https://github.com/rwalsh849/rule0.git@v0.15.0"
@@ -91,6 +93,7 @@ Traditional Spec-Driven Development (SDD) assumes you can write a perfect specif
    - `spec/capabilities/CAP-*.md`: UI-agnostic `CAP-*` capabilities (`## Purpose & Behavior`, `## Fail-Closed Invariants`, `## Abstract Operator Affordances`).
    - `spec/decisions/DEC-*.md`: evidence-anchored `DEC-*` records tied to ledger `evidence_refs`, falsifiable `reopen_triggers`, and explicit `anti_specs` (`## Anti-Specs (Do Not Rebuild)`).
    - `spec/contracts/CONTRACT-*.md` + deterministic `spec/spec_graph.json` & `spec/SPEC_INDEX.md`: stack-independent `CONTRACT-*` boundaries and compiled traceability indexes.
+   - *(Optional Layer 6)* `spec/hazards/HAZ-*.md`: structured Hazard / FMEA registry with `--hazards` safety-case readouts and automatic `--context-for` injection before editing affected nodes.
    - **Cold Clean-Room Rebuild Audit** ([`skills/spec-distill-and-audit/SKILL.md`](skills/spec-distill-and-audit/SKILL.md)): dispatch a fresh subagent with read access *only* to `spec/` (never `src/` or UI code) to expose unstated invariants or framework leaks before locking the spec.
 
 ## Layout
