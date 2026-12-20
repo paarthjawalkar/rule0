@@ -99,7 +99,7 @@ def _write_valid_spec_fixture(root: Path, *, with_ledger: bool = True) -> Path:
         "source_issues: [12, '#15']\n"
         "source_prs: [21]\n"
         "---\n\n"
-        "## Purpose & Physics\n\n"
+        "## Purpose & Behavior\n\n"
         "Enforce deterministic hold when telemetry age exceeds 500 ms.\n\n"
         "## Fail-Closed Invariants\n\n"
         "Missing or corrupt telemetry triggers safe hold immediately.\n\n"
@@ -874,7 +874,7 @@ class TestSpecGuard(unittest.TestCase):
                     "    tracking_issue: https://github.com/acme/repo/issues/77\n"
                     '  - question: "Persist stall trace to disk?"\n'
                     '    default_in_code: "In-memory ring buffer only"\n'
-                    "    blocking_for: field_flight\n"
+                    "    blocking_for: preprod\n"
                     '    options: ["ring buffer", "append-only jsonl"]\n'
                     '    tracking_issue: "acme/repo#88"\n',
                 ),
@@ -944,7 +944,7 @@ class TestSpecGuard(unittest.TestCase):
             self.assertEqual(rc_pd, 0, out_pd)
             self.assertIn("Pending decisions & open questions (3):", out_pd)
             self.assertIn("blocking_for=release", out_pd)
-            self.assertIn("blocking_for=field_flight", out_pd)
+            self.assertIn("blocking_for=preprod", out_pd)
             self.assertIn("[tracking_issue: 91]", out_pd)
 
             rc_pd_j, out_pd_j = _run_cli(["--repo-root", str(root), "--pending-decisions", "--json"])
@@ -953,7 +953,7 @@ class TestSpecGuard(unittest.TestCase):
             self.assertTrue(pd_payload["ok"])
             self.assertEqual(pd_payload["count"], 3)
 
-            # --fail-on-blocking-decisions release / field_flight (exact milestone match)
+            # --fail-on-blocking-decisions release / preprod (exact milestone match)
             rc_rel, out_rel = _run_cli(
                 ["--repo-root", str(root), "--fail-on-blocking-decisions", "release", "--json"]
             )
@@ -964,10 +964,10 @@ class TestSpecGuard(unittest.TestCase):
             self.assertEqual(rel_blk["items"][0]["decision_id"], "DEC-003")
 
             rc_ff, out_ff = _run_cli(
-                ["--repo-root", str(root), "--fail-on-blocking-decisions", "field_flight"]
+                ["--repo-root", str(root), "--fail-on-blocking-decisions", "preprod"]
             )
             self.assertEqual(rc_ff, 1, out_ff)
-            self.assertIn("BLOCKING DECISION (field_flight): DEC-001 (open_question:DEC-001-OQ2)", out_ff)
+            self.assertIn("BLOCKING DECISION (preprod): DEC-001 (open_question:DEC-001-OQ2)", out_ff)
             self.assertNotIn("DEC-003", out_ff)
 
             # Removing blockers clears both gates cleanly
@@ -976,7 +976,7 @@ class TestSpecGuard(unittest.TestCase):
                 encoding="utf-8",
             )
             dec1.write_text(
-                dec1.read_text(encoding="utf-8").replace("blocking_for: field_flight", "blocking_for: none"),
+                dec1.read_text(encoding="utf-8").replace("blocking_for: preprod", "blocking_for: none"),
                 encoding="utf-8",
             )
             rc_rel_ok, out_rel_ok = _run_cli(
@@ -985,10 +985,10 @@ class TestSpecGuard(unittest.TestCase):
             self.assertEqual(rc_rel_ok, 0, out_rel_ok)
             self.assertIn("OK: 0 decisions blocking 'release'.", out_rel_ok)
             rc_ff_ok, out_ff_ok = _run_cli(
-                ["--repo-root", str(root), "--fail-on-blocking-decisions", "field_flight"]
+                ["--repo-root", str(root), "--fail-on-blocking-decisions", "preprod"]
             )
             self.assertEqual(rc_ff_ok, 0, out_ff_ok)
-            self.assertIn("OK: 0 decisions blocking 'field_flight'.", out_ff_ok)
+            self.assertIn("OK: 0 decisions blocking 'preprod'.", out_ff_ok)
 
     def test_pending_decision_and_open_questions_fail_closed_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1175,7 +1175,7 @@ class TestSpecGuard(unittest.TestCase):
                     "  - id: OQ-CORE-1\n"
                     '    question: "Allow bounded retry before safe hold?"\n'
                     '    default_in_code: "0 retries"\n'
-                    "    blocking_for: field_flight\n"
+                    "    blocking_for: preprod\n"
                     '    options: ["0 retries", "1 retry"]\n'
                     "    tracking_issue: 42\n",
                 ),
@@ -1196,7 +1196,7 @@ class TestSpecGuard(unittest.TestCase):
                 "source_issues: [30]\n"
                 "source_prs: [31]\n"
                 "---\n\n"
-                "## Purpose & Physics\nTransport framing.\n\n"
+                "## Purpose & Behavior\nTransport framing.\n\n"
                 "## Fail-Closed Invariants\nReject corrupt frames.\n\n"
                 "## Abstract Operator Affordances\nExpose link status.\n",
                 encoding="utf-8",
@@ -1357,7 +1357,7 @@ class TestSpecGuard(unittest.TestCase):
                     f"---\nid: {cid}\ntitle: {title}\nstatus: active\nowner_node: {nid}\n"
                     "tier: service\nschemas: []\ndecisions: []\ncontracts: []\n"
                     "source_issues: []\nsource_prs: []\n---\n\n"
-                    "## Purpose & Physics\nP.\n\n## Fail-Closed Invariants\nI.\n\n"
+                    "## Purpose & Behavior\nP.\n\n## Fail-Closed Invariants\nI.\n\n"
                     "## Abstract Operator Affordances\nA.\n",
                     encoding="utf-8",
                 )
@@ -1367,6 +1367,56 @@ class TestSpecGuard(unittest.TestCase):
             self.assertEqual([n["id"] for n in ctx["nodes"]], ["api"])
             self.assertEqual([c["id"] for c in ctx["capabilities"]], ["CAP-API"])
             self.assertEqual([n["id"] for n in ctx["neighbors"]["forbidden_deps"]], ["billing"])
+
+    def test_neutralized_sdid_names_and_legacy_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root, with_ledger=True)
+
+            # New neutral status 'provisional' is accepted
+            dec1 = root / "spec" / "decisions" / "DEC-001.md"
+            orig_dec1 = dec1.read_text(encoding="utf-8")
+            dec1.write_text(orig_dec1.replace("status: accepted", "status: provisional"), encoding="utf-8")
+            ok_res = validate_spec(root)
+            self.assertTrue(ok_res["ok"], ok_res["errors"])
+
+            # Legacy decision status fails closed (zero shims)
+            dec1.write_text(
+                orig_dec1.replace("status: accepted", "status: provisional_pending_field_test"),
+                encoding="utf-8",
+            )
+            bad_status = validate_spec(root)
+            self.assertFalse(bad_status["ok"])
+            self.assertIn("invalid status 'provisional_pending_field_test'", "\n".join(bad_status["errors"]))
+
+            # Legacy blocking_for value fails closed (zero shims)
+            dec1.write_text(
+                orig_dec1.replace(
+                    "source_prs: [21, 25]\n",
+                    "source_prs: [21, 25]\n"
+                    "open_questions:\n"
+                    "  - id: OQ-LEGACY\n"
+                    '    question: "Q?"\n'
+                    '    default_in_code: "safe default"\n'
+                    "    blocking_for: field_flight\n"
+                    '    options: ["a", "b"]\n',
+                ),
+                encoding="utf-8",
+            )
+            bad_blk = validate_spec(root)
+            self.assertFalse(bad_blk["ok"])
+            self.assertIn("Invalid blocking_for 'field_flight'", "\n".join(bad_blk["errors"]))
+
+            # Legacy CAP heading fails closed (zero shims)
+            dec1.write_text(orig_dec1, encoding="utf-8")
+            cap1 = root / "spec" / "capabilities" / "CAP-001.md"
+            cap1.write_text(
+                cap1.read_text(encoding="utf-8").replace("## Purpose & Behavior", "## Purpose & Physics"),
+                encoding="utf-8",
+            )
+            bad_heading = validate_spec(root)
+            self.assertFalse(bad_heading["ok"])
+            self.assertIn("missing required body heading '## Purpose & Behavior'", "\n".join(bad_heading["errors"]))
 
 
 if __name__ == "__main__":

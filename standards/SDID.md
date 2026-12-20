@@ -57,7 +57,7 @@ spec/
 ### Layer 3 — `spec/capabilities/CAP-*.md`
 - **Required frontmatter:** `id` (must match filename stem), `title`, `status`, `owner_node` (must exist in `system_graph.json`), `tier` (in tier allowlist), `schemas` (list of repo-relative schema paths), `decisions` (list of `DEC-*` IDs), `contracts` (list of repo-relative contract paths), `source_issues` (list of issue numbers/IDs), `source_prs` (list of PR numbers/IDs).
 - **Required body headings:**
-  - `## Purpose & Physics`
+  - `## Purpose & Behavior`
   - `## Fail-Closed Invariants`
   - `## Abstract Operator Affordances` *(describe operator intents and telemetry outputs without prescribing React/DOM/CLI widget frameworks)*
 - All `schemas` and `contracts` paths MUST resolve strictly inside `--repo-root` (fail-closed path-traversal guard) and exist on disk.
@@ -65,7 +65,7 @@ spec/
 ### Layer 4 — `spec/decisions/DEC-*.md`
 - **Required frontmatter:**
   - `id` (must match filename stem), `title`
-  - `status` in `("accepted", "provisional_pending_field_test", "pending_decision", "superseded", "rejected")`
+  - `status` in `("accepted", "provisional", "pending_decision", "superseded", "rejected")`
   - `evidence_refs` (non-empty list of evidence references). Supports typed prefixes so ML/experimental and pure architecture/security ADRs coexist cleanly under `--verify-ledger` / `--ledger-path`:
     - `run:<run_id>` (or unprefixed `<run_id>`): verified against all configured/supplied JSONL ledgers (supports repeatable `--ledger-path` and glob patterns via `spec.ledger_paths` in `.agents/rule0.json`). An `accepted` decision cannot cite *only* `rejected_dead_end` ledger runs.
     - `pr:<N>`, `issue:<N>`: positive integer or `owner/repo#N`.
@@ -79,12 +79,12 @@ spec/
   - Use `status: pending_decision` for an entire unresolved ADR, or add optional `open_questions` (list of flat mapping entries) on any `DEC-*.md` (e.g., an `accepted` ADR carrying 1–2 unresolved `ASK_USER` choices).
   - Every `pending_decision` ADR and every `open_questions` entry MUST declare:
     - `default_in_code` (non-empty string): exact fail-closed default currently running, keeping clean-room rebuilds unambiguous while unresolved.
-    - `blocking_for`: one of `"none"`, `"field_flight"`, or `"release"`.
+    - `blocking_for`: one of `"none"`, `"preprod"`, or `"release"`.
     - `options` (non-empty list of strings): candidate choices.
     - Optional `tracking_issue`: positive integer, `owner/repo#N`, or `http(s)` URL linking to the corresponding `needs-decision` GitHub Issue.
   - Each `open_questions` entry also requires `question` (non-empty string) and supports an optional unique `id` (defaults to `<DEC-ID>-OQ<N>`).
   - **Division of labor:** `spec/decisions/DEC-*.md` is the git-versioned source of truth for technical/architectural pending decisions, active fail-closed defaults, options, and resolution triggers. GitHub Issues (`needs-decision`) serve as the action queue / inbox / stakeholder discussion linking back to the `DEC-*` ID.
-  - Compiled into the `## Pending Decisions & Open Questions` table in `spec/SPEC_INDEX.md` and `pending_decisions` array in `spec/spec_graph.json`. Query via `rule0/spec.py --pending-decisions` and enforce milestone gates with `--fail-on-blocking-decisions field_flight|release` (exact `blocking_for` match; exits `1` on blockers).
+  - Compiled into the `## Pending Decisions & Open Questions` table in `spec/SPEC_INDEX.md` and `pending_decisions` array in `spec/spec_graph.json`. Query via `rule0/spec.py --pending-decisions` and enforce milestone gates with `--fail-on-blocking-decisions preprod|release` (exact `blocking_for` match; exits `1` on blockers).
 - **Required body headings:**
   - `## Context & Evidence`
   - `## Decision`

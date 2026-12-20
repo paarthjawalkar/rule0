@@ -15,7 +15,7 @@ Works out of the box with **Antigravity, Claude Code, OpenAI Codex, Devin, Curso
 Paste this prompt into your AI coding agent inside any new or existing ("brownfield") repository:
 
 ```markdown
-Attach https://github.com/rwalsh849/rule0.git as a Git submodule at `.rule0` pinned to `v0.9.1`,
+Attach https://github.com/rwalsh849/rule0.git as a Git submodule at `.rule0` pinned to `v0.10.0`,
 then follow `.rule0/skills/adopt-rule0/SKILL.md` end-to-end:
 1. Discover this repo's architecture and generate `.agents/rule0.json` (plus `.agents/skills.json`
    and, if using Antigravity, `.agents/plugins.json`).
@@ -34,7 +34,7 @@ before committing or merging to `main`.
 
 ```bash
 git submodule add https://github.com/rwalsh849/rule0.git .rule0
-git -C .rule0 checkout v0.9.1
+git -C .rule0 checkout v0.10.0
 python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json
 sh .rule0/enforcement/git-hooks/install_hooks.sh
 ```
@@ -62,7 +62,7 @@ Traditional Spec-Driven Development (SDD) assumes you can write a perfect specif
 2. **Stroke 2 — Distill & Lock into Clean-Room `spec/`:** Distill verified behavior into a 5-layer, stack-independent, UI-agnostic `spec/` tree enforced mechanically by `rule0/spec.py`:
    - `spec/architecture/system_graph.json`: acyclic component DAG with explicit `forbidden_deps` boundaries.
    - `spec/schemas/*.schema.json`: typed JSON Schema contracts.
-   - `spec/capabilities/CAP-*.md`: UI-agnostic `CAP-*` capabilities (`## Purpose & Physics`, `## Fail-Closed Invariants`, `## Abstract Operator Affordances`).
+   - `spec/capabilities/CAP-*.md`: UI-agnostic `CAP-*` capabilities (`## Purpose & Behavior`, `## Fail-Closed Invariants`, `## Abstract Operator Affordances`).
    - `spec/decisions/DEC-*.md`: evidence-anchored `DEC-*` records tied to ledger `evidence_refs`, falsifiable `reopen_triggers`, and explicit `anti_specs` (`## Anti-Specs (Do Not Rebuild)`).
    - `spec/contracts/CONTRACT-*.md` + deterministic `spec/spec_graph.json` & `spec/SPEC_INDEX.md`: stack-independent `CONTRACT-*` boundaries and compiled traceability indexes.
    - **Cold Clean-Room Rebuild Audit** ([`skills/spec-distill-and-audit/SKILL.md`](skills/spec-distill-and-audit/SKILL.md)): dispatch a fresh subagent with read access *only* to `spec/` (never `src/` or UI code) to expose unstated invariants or framework leaks before locking the spec.

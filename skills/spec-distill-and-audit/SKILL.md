@@ -24,10 +24,10 @@ Execute the Spec-Driven Iterative Development (SDID) two-stroke methodology defi
 3. **Capabilities (`spec/capabilities/CAP-*.md`):**
    - Separate physics, fail-closed invariants, and **Abstract Operator Affordances** from any concrete UI framework (React, DOM, CLI flags, Godot nodes).
    - Required frontmatter: `id`, `title`, `status`, `owner_node`, `tier`, `schemas`, `decisions`, `contracts`, `source_issues`, `source_prs`.
-   - Required headings: `## Purpose & Physics`, `## Fail-Closed Invariants`, `## Abstract Operator Affordances`.
+   - Required headings: `## Purpose & Behavior`, `## Fail-Closed Invariants`, `## Abstract Operator Affordances`.
 4. **Decisions & Anti-Specs (`spec/decisions/DEC-*.md`):**
-   - Set `status` to one of `accepted`, `provisional_pending_field_test`, `pending_decision`, `superseded`, or `rejected`.
-   - For unresolved `pending_decision` ADRs (and optional `open_questions` entries on any `DEC-*.md`), require `default_in_code`, `blocking_for` (`none` | `field_flight` | `release`), and non-empty `options` (plus optional `tracking_issue` pointing to the `needs-decision` GitHub Issue). Query with `--pending-decisions` and gate milestones with `--fail-on-blocking-decisions field_flight|release`.
+   - Set `status` to one of `accepted`, `provisional`, `pending_decision`, `superseded`, or `rejected`.
+   - For unresolved `pending_decision` ADRs (and optional `open_questions` entries on any `DEC-*.md`), require `default_in_code`, `blocking_for` (`none` | `preprod` | `release`), and non-empty `options` (plus optional `tracking_issue` pointing to the `needs-decision` GitHub Issue). Query with `--pending-decisions` and gate milestones with `--fail-on-blocking-decisions preprod|release`.
    - Populate non-empty `evidence_refs` using typed prefixes (`run:<run_id>` for ledger runs; `pr:<N>`, `issue:<N>`, `commit:<sha>`, `doc:<path>`, `test:<path>`, `audit:<path>` for non-ML architectural ADRs) and falsifiable `reopen_triggers`. An `accepted` decision cannot cite only `rejected_dead_end` ledger runs.
    - Maintain explicit `anti_specs` for every rejected dead end or superseded heuristic (both in frontmatter and under `## Anti-Specs (Do Not Rebuild)`) so future agents never re-attempt failed experiments.
    - Required headings: `## Context & Evidence`, `## Decision`, `## Anti-Specs (Do Not Rebuild)`.

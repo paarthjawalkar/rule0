@@ -2,6 +2,11 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.10.0 — Domain-Neutral SDID Enum & Heading Names (Breaking)
+
+- **Breaking SDID Renames (`rule0/spec.py`, `standards/SDID.md`, `skills/spec-distill-and-audit/SKILL.md`, `README.md`):**
+  - Replaced `blocking_for: "field_flight"` (and `--fail-on-blocking-decisions field_flight`) with `"preprod"` (`none` | `preprod` | `release`), `DEC-*` `status: "provisional_pending_field_test"` with `"provisional"`, and `CAP-*` required heading `## Purpose & Physics` with `## Purpose & Behavior` (zero backwards-compatibility shims per Rule 0; consumer repos using SDID should update those strings and re-run `rule0/spec.py --compile-index`) (#14).
+
 ## 0.9.1 — Micro-`ssc` Follow-Up Harvest in Adapter Rules, Train & `ssc`
 
 - **Micro-`ssc` Follow-Up Harvest (`adapters/antigravity/rules/AGENTS.md`, `skills/pr-integration-train/SKILL.md`, `skills/session-shutdown-check/SKILL.md`):**
