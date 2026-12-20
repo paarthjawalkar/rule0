@@ -2,6 +2,23 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.16.4 — Vault Restore Hardening, Fail-Closed `queue_script`, `LEDGER.md` Renderer, Unused-Config Self-Check & AST Nits
+
+- **`restore_locked_checkpoint()` Integrity & Path Confinement (`rule0/ledger.py` — closes #54):**
+  - Verifies `entry["content_sha256"]` fail-closed before reading or restoring any file, and confines `vault_relpath` strictly inside `vault_dir.resolve()` (rejecting absolute paths and `../` traversal even if `content_sha256` was recomputed).
+- **Fail-Closed `train.queue_script` (`rule0/train.py` — closes #55):**
+  - `train.py` now raises `TrainSweepError` instead of silently skipping `retarget-pr` or `mark-integrated` when a configured or expected `queue_script` path does not exist.
+- **Deterministic `LEDGER.md` Renderer, Wired Config Fields, Unused-Config Self-Check & AST/Doc Nits (`rule0/ledger.py`, `rule0/queue.py`, `rule0/guard.py`, `rule0/_guard_ast.py`, `scripts/rule0_self_checks.py`, `spec/schemas/rule0_config.schema.json`, `standards/GITHUB_WORKFLOW.md` — closes #56):**
+  - Added `render_ledger_markdown()`, atomic `write_ledger_markdown()`, and `rule0-ledger --render-markdown PATH`.
+  - Wired `QueueConfig.bootstrap_commands` into `claim_issue()` and `dispatch-plan`, `LedgerConfig.vault_root_env_var` into sibling `locked_checkpoints.json` verification during `guard.py --check`, and `LedgerConfig.default_markdown_relpath` into `guard.py --advise`.
+  - Documented `LedgerConfig.mlflow_uri_env_var` and `LedgerConfig.provenance_watch_paths` as declarative consumer-script defaults in `spec/schemas/rule0_config.schema.json`, and added `_check_config_fields_consumed()` (`[SelfCheckUnusedConfigField]`) to `scripts/rule0_self_checks.py`.
+  - Tightened `rule0/_guard_ast.py` so unraised `SystemExit(1)` no longer counts as terminating and `x = yield 1` inside assignments is caught as escaping; bumped `_AST_CACHE_VERSION` to `4`.
+  - Removed the leftover `(Rule 14)` parenthetical in `standards/GITHUB_WORKFLOW.md`.
+
+### Upgrade Notes
+- **Drop-in backwards compatible** with `v0.16.3`.
+- **Stricter fail-closed checks:** `restore_locked_checkpoint()` now rejects missing/mismatched `content_sha256` and escaping `vault_relpath` values; `train.py` now fails closed if `train.queue_script` does not exist; `guard.py --check` automatically verifies any sibling `locked_checkpoints.json` next to discovered ledgers (and checks vault files when `ledger.vault_root_env_var` is set); and AST cache schema bumps to `4`.
+
 ## 0.16.3 — Mechanical Release-Quality Gates, `ast.Yield` Exit Fix & `merge --ff-only` Prefix Parity
 
 - **Cross-Function Invariant Matrices (`tests/test_queue.py`, `tests/test_guard.py`, `rule0/_guard_ast.py`, `rule0/_guard_hooks.py`):**
