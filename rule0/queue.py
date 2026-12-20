@@ -330,9 +330,17 @@ def targets_overlap(a: str, b: str) -> bool:
     if not a_glob and not b_glob:
         return False
     if a_glob and not b_glob:
-        return fnmatch(nb, na) or (na.endswith("/**") and nb.startswith(na[:-3]))
+        if na.endswith("/**"):
+            prefix = na[:-3].rstrip("/")
+            if nb == prefix or nb.startswith(prefix + "/"):
+                return True
+        return fnmatch(nb, na)
     if b_glob and not a_glob:
-        return fnmatch(na, nb) or (nb.endswith("/**") and na.startswith(nb[:-3]))
+        if nb.endswith("/**"):
+            prefix = nb[:-3].rstrip("/")
+            if na == prefix or na.startswith(prefix + "/"):
+                return True
+        return fnmatch(na, nb)
     pa, pb = _glob_static_prefix(na), _glob_static_prefix(nb)
     if not pa or not pb:
         return True
@@ -467,7 +475,7 @@ class GitHubTrackerBackend:
             "  repository(owner: $owner, name: $name) {"
             "    issue(number: $number) {"
             "      id"
-            "      blockedBy(first: 100) { nodes { id number state } }"
+            "      blockedBy(first: 100) { nodes { id number state } pageInfo { hasNextPage } }"
             "    }"
             "  }"
             "}",
@@ -483,6 +491,11 @@ class GitHubTrackerBackend:
         if not isinstance(node_id, str) or not node_id.strip():
             raise WorkQueueError(f"GitHub issue #{issue_num} is missing GraphQL node ID in {self.repo}.")
         blocked_conn = issue_obj.get("blockedBy")
+        page_info = blocked_conn.get("pageInfo") if isinstance(blocked_conn, dict) else None
+        if isinstance(page_info, dict) and page_info.get("hasNextPage"):
+            raise WorkQueueError(
+                f"GitHub issue #{issue_num} has >100 blockedBy edges; pagination required (fail-closed)."
+            )
         raw_nodes = blocked_conn.get("nodes") if isinstance(blocked_conn, dict) else None
         nodes = [n for n in (raw_nodes or ()) if isinstance(n, dict) and n.get("number") is not None]
         return node_id.strip(), nodes
@@ -534,7 +547,7 @@ class GitHubTrackerBackend:
                 "    issues(states: OPEN, first: 100, after: $cursor) {"
                 "      nodes {"
                 "        number"
-                "        blockedBy(first: 100) { nodes { number state } }"
+                "        blockedBy(first: 100) { nodes { number state } pageInfo { hasNextPage } }"
                 "      }"
                 "      pageInfo { hasNextPage endCursor }"
                 "    }"
@@ -552,6 +565,11 @@ class GitHubTrackerBackend:
                 if not isinstance(node, dict) or node.get("number") is None:
                     continue
                 bconn = node.get("blockedBy")
+                bpage = bconn.get("pageInfo") if isinstance(bconn, dict) else None
+                if isinstance(bpage, dict) and bpage.get("hasNextPage"):
+                    raise WorkQueueError(
+                        f"GitHub issue #{node['number']} has >100 blockedBy edges; pagination required (fail-closed)."
+                    )
                 bnodes = bconn.get("nodes") if isinstance(bconn, dict) else ()
                 open_blks = sorted(
                     {
@@ -1021,33 +1039,46 @@ def _git_verify_commit_on_ref(repo_dir: Path, commit: str, ref: str) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=15.0,
     )
     if proc.returncode != 0:
         raise WorkQueueError(f"Fail-closed: commit {commit!r} is NOT an ancestor of {ref!r}.")
 
 
-def _resolve_origin_default_ref(repo_dir: Path) -> str:
+def _resolve_origin_default_ref(repo_dir: Path, *, default_branch: Optional[str] = None) -> str:
     env = _non_interactive_git_env()
+    candidates: List[str] = []
+    if default_branch and default_branch.strip():
+        clean = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
+        if clean:
+            candidates.append(f"origin/{clean}")
     sym = subprocess.run(
         ["git", "-C", str(repo_dir), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
         capture_output=True,
         text=True,
         check=False,
         env=env,
+        timeout=15.0,
     )
-    if sym.returncode == 0 and sym.stdout.strip():
-        return sym.stdout.strip()
-    for cand in ("origin/main", "origin/master"):
+    if sym.returncode == 0 and sym.stdout.strip().startswith("origin/"):
+        ref = sym.stdout.strip()
+        if ref not in candidates:
+            candidates.append(ref)
+    for fallback in ("origin/main", "origin/master"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for cand in candidates:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "rev-parse", "--verify", cand],
             capture_output=True,
             text=True,
             check=False,
             env=env,
+            timeout=15.0,
         )
         if proc.returncode == 0:
             return cand
-    return "origin/main"
+    return candidates[0]
 
 
 def _compute_newly_unblocked_on_train(
@@ -1059,7 +1090,7 @@ def _compute_newly_unblocked_on_train(
     open_issues = tracker.list_open_issues()
     open_by_id: Dict[str, Dict[str, Any]] = {}
     for it in open_issues:
-        iid = str(it.get("id") or it.get("number") or "").strip()
+        iid = _issue_id_str(it)
         if iid:
             open_by_id[iid] = it
     unlocked: List[Dict[str, Any]] = []
@@ -1143,13 +1174,14 @@ def resolve_issues(
     summary: str = "",
     verify_on_main: bool = False,
     base_ref: Optional[str] = None,
+    default_branch: Optional[str] = None,
     repo_dir: Optional[Path] = None,
     requester: GitHubRequester = default_github_request,
     tracker: Optional[IssueTrackerBackend] = None,
 ) -> Dict[str, Any]:
     if verify_on_main and commit:
         eff_repo_dir = repo_dir or Path.cwd()
-        eff_ref = base_ref or _resolve_origin_default_ref(eff_repo_dir)
+        eff_ref = base_ref or _resolve_origin_default_ref(eff_repo_dir, default_branch=default_branch)
         _git_verify_commit_on_ref(eff_repo_dir, commit, eff_ref)
     eff_tracker = _resolve_effective_tracker(repo, token, requester, tracker)
     strip_set = set(TRANSIENT_LOCK_LABELS) | {INTEGRATED_TRAIN_LABEL} | CLOUD_CLAIMABLE_LABELS | {"greenlit:local"}
@@ -1535,6 +1567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pr=args.pr,
                 summary=args.summary,
                 verify_on_main=args.verify_on_main,
+                default_branch=cfg.worktree.default_branch,
                 repo_dir=repo_dir,
                 tracker=tracker,
             )

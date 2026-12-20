@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import shlex
+import string
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CONFIG_CANDIDATE_RELPATHS: Tuple[str, ...] = (
@@ -83,6 +84,7 @@ VALID_RATCHET_CATEGORIES: Tuple[str, ...] = (
     "private_import",
     "hardcoded_path",
     "runtime_airgap",
+    "subprocess_timeout",
 )
 
 DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS: Tuple[str, ...] = ("**/__init__.py",)
@@ -163,6 +165,8 @@ class Rule0Config:
     ratchet_caps: Dict[str, int] = field(default_factory=dict)
     mutating_release_patterns: Tuple[str, ...] = ()
     full_sweep_patterns: Tuple[str, ...] = ()
+    check_subprocess_timeout: bool = False
+    max_module_lines: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +198,7 @@ class TrainConfig:
     queue_script: Optional[str] = None
     test_command: Optional[Tuple[str, ...]] = None
     extra_validation_commands: Tuple[Tuple[str, ...], ...] = ()
+    pr_refspec_template: str = "pull/{pr}/head"
 
 
 @dataclass(frozen=True)
@@ -330,6 +335,8 @@ _KNOWN_RULE0_KEYS = frozenset(
         "ratchet_caps",
         "mutating_release_patterns",
         "full_sweep_patterns",
+        "check_subprocess_timeout",
+        "max_module_lines",
     }
 )
 _KNOWN_QUEUE_KEYS = frozenset(
@@ -357,6 +364,7 @@ _KNOWN_TRAIN_KEYS = frozenset(
         "queue_script",
         "test_command",
         "extra_validation_commands",
+        "pr_refspec_template",
     }
 )
 _KNOWN_WORKTREE_KEYS = frozenset(
@@ -525,6 +533,9 @@ def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
     extra_mod = raw.get("extra_checks_module")
     if extra_mod is not None:
         extra_mod = _require_str(extra_mod, "rule0.extra_checks_module")
+    max_mod_lines: Optional[int] = None
+    if raw.get("max_module_lines") is not None:
+        max_mod_lines = _require_int(raw["max_module_lines"], "rule0.max_module_lines", minimum=50)
     return Rule0Config(
         scan_dirs=_require_str_tuple(raw["scan_dirs"], "rule0.scan_dirs")
         if "scan_dirs" in raw
@@ -632,6 +643,10 @@ def _parse_rule0_section(raw: Mapping[str, Any]) -> Rule0Config:
         full_sweep_patterns=_require_str_tuple(raw["full_sweep_patterns"], "rule0.full_sweep_patterns")
         if "full_sweep_patterns" in raw
         else defaults.full_sweep_patterns,
+        check_subprocess_timeout=_require_bool(raw["check_subprocess_timeout"], "rule0.check_subprocess_timeout")
+        if "check_subprocess_timeout" in raw
+        else defaults.check_subprocess_timeout,
+        max_module_lines=max_mod_lines,
     )
 
 
@@ -727,6 +742,42 @@ def _parse_extra_validation_commands(raw: Any) -> Tuple[Tuple[str, ...], ...]:
     return tuple(out)
 
 
+def _parse_pr_refspec_template(raw: Any) -> str:
+    val = _require_str(raw, "train.pr_refspec_template")
+    if "{pr}" not in val:
+        raise ConfigError(
+            f"Config field 'train.pr_refspec_template' must contain '{{pr}}' placeholder, got {val!r}"
+        )
+    if (
+        any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val)
+        or ".." in val
+        or ":" in val
+        or val.startswith("/")
+        or val.endswith("/")
+    ):
+        raise ConfigError(
+            f"Config field 'train.pr_refspec_template' contains invalid ref characters: {val!r}"
+        )
+    try:
+        parsed_fields = list(string.Formatter().parse(val))
+    except ValueError as exc:
+        raise ConfigError(f"Config field 'train.pr_refspec_template' has invalid format syntax: {exc}") from exc
+    saw_pr = False
+    for _lit, field_name, format_spec, conversion in parsed_fields:
+        if field_name is None:
+            continue
+        if field_name != "pr" or format_spec or conversion:
+            raise ConfigError(
+                f"Config field 'train.pr_refspec_template' may only use plain '{{pr}}' placeholder, got {val!r}"
+            )
+        saw_pr = True
+    if not saw_pr:
+        raise ConfigError(
+            f"Config field 'train.pr_refspec_template' must contain '{{pr}}' placeholder, got {val!r}"
+        )
+    return val
+
+
 def _parse_train_section(raw: Mapping[str, Any]) -> TrainConfig:
     _reject_unknown_keys(raw, _KNOWN_TRAIN_KEYS, "train")
     defaults = TrainConfig()
@@ -772,6 +823,9 @@ def _parse_train_section(raw: Mapping[str, Any]) -> TrainConfig:
         extra_validation_commands=_parse_extra_validation_commands(raw["extra_validation_commands"])
         if "extra_validation_commands" in raw
         else defaults.extra_validation_commands,
+        pr_refspec_template=_parse_pr_refspec_template(raw["pr_refspec_template"])
+        if "pr_refspec_template" in raw
+        else defaults.pr_refspec_template,
     )
 
 

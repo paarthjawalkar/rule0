@@ -2,6 +2,26 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.16.0 — Forge-Agnostic Train Refspec, Subprocess Timeouts, Module Line Budgets & Modularized `guard`/`spec`
+
+- **Configurable PR/MR Fetch Refspec (`rule0/train.py`, `rule0/config.py`, `spec/schemas/rule0_config.schema.json` — closes #37):**
+  - Added `train.pr_refspec_template` (default `"pull/{pr}/head"`, enabling GitLab `"merge-requests/{pr}/head"` and other Git forges) validated fail-closed via `string.Formatter().parse()` so only a plain `{pr}` placeholder is allowed with no whitespace, `..`, `:`, or leading/trailing `/`.
+- **Subprocess Timeout & Module Line Budget Guards, Default-Branch Wiring & Shared Dockerfile Helper (`rule0/guard.py`, `rule0/train.py`, `rule0/queue.py`, `scripts/rule0_self_checks.py`, `examples/` — closes #38):**
+  - Promoted two opt-in mechanical checks (both enabled on `rule0` itself in `.agents/rule0.json`): `rule0.check_subprocess_timeout` (`[SubprocessNoTimeout]` / `[Diff SubprocessNoTimeout]`, ratchet category `"subprocess_timeout"`) and `rule0.max_module_lines` (`[ModuleLineBudget]`, set to `2200`).
+  - Added explicit `timeout=` to every remaining `subprocess.run()` call across `rule0/guard.py`, `rule0/train.py`, `rule0/queue.py`, `scripts/rule0_self_checks.py`, `examples/single-package/rule0_repo_checks.py`, and `examples/trackers/beads_tracker.py`.
+  - Extracted shared `find_dockerfiles()` used by both `_check_dockerignore_airgap()` and `build_adoption_advice()`, wired `worktree.default_branch` into `_resolve_diff_base_ref()`, `train.py`, and `queue.py`, updated `spec.py` / `system_graph.json` docs to mention optional Layer 6 `hazards/`, and removed dead `source_roots` in `audit_spec_module_coverage_impl()`.
+- **Modularized `rule0/spec.py` and `rule0/guard.py` (`rule0/_guard_hooks.py`, `rule0/_spec_yaml.py`, `rule0/_spec_analysis.py` — closes #39):**
+  - Split internal helpers into private submodules while preserving all public APIs, CLI entrypoints, pure-stdlib startup, and zero cross-module `_private` imports: `rule0/spec.py` shrunk from `3,214` → `1,997` lines and `rule0/guard.py` from `2,614` → `2,144` lines.
+- **README Clarity & Harness-Support Transparency (`README.md` — closes #40):**
+  - Added the 1-screen `### What's in rule0/ (by Level)` module mapping table covering all 12 public modules, and added an explicit harness-support note stating `rule0` is primarily developed and tested in Antigravity (currently the only first-party native lifecycle-hook adapter) while welcoming adapter PRs.
+- **Section 7 Pre-Release Zero-Context Cold Audit Hardening:**
+  - Caught and fixed **0 P0 + 5 P1 + 8 P2** items before tagging: fixed `_compute_newly_unblocked_on_train()` keying GitHub issues by DB `id` instead of `number`, wired `default_branch` into `queue.py resolve --verify-on-main`, fixed custom `default_branch` sync-merge counting and base protection in `train.py`, made `git ls-files` fail-closed + `skip_dirs`-filtered in `audit_diff_rule0_invariants()`, restored missing `Optional`/`Sequence` typing imports in `rule0/_spec_yaml.py`, rejected unknown `{...}` keys in `train.pr_refspec_template`, forwarded explicit `--config` to child `guard.py`/`queue.py` subprocesses in `train.py`, fixed `targets_overlap()` `/**` prefix boundary, tightened rebase target matching in `rule0/_guard_hooks.py` (no `"main" in "domain"` false positives), included custom `spec.hazards_dir` in diff spec-touch checks, failed closed on `blockedBy.pageInfo.hasNextPage`, confined config-sourced `spec.ledger_paths` inside `repo_root`, removed duplicate `_HAZARD_SEVERITY_ORDER`, added `"errors"` to `--fail-on-blocking-decisions --json`, and made `compile_index()` / `--stamp-diff` writes atomic.
+
+### Upgrade Notes
+- **Drop-in backwards compatible** with `v0.15.0`: `train.pr_refspec_template` defaults to `"pull/{pr}/head"`, `rule0.check_subprocess_timeout` defaults to `false`, and `rule0.max_module_lines` defaults to `null`.
+- **Internal modularization:** All public imports and console scripts remain unchanged. Any external script that imported the private symbol `rule0.guard._branch_not_yet_landed_on_main` should switch to `rule0._guard_hooks.branch_not_yet_landed_on_main`.
+- **Stricter defaults & fail-closed fixes:** `rule0/guard.py` hot-path `git` calls now enforce explicit timeouts (`5s`–`30s`) and fail closed on `git ls-files` errors; `rule0/spec.py` confines config-sourced `spec.ledger_paths` inside `repo_root`; `rule0/queue.py` fails closed if an issue has `> 100` `blockedBy` edges; and `rule0/train.py` rejects sweeping directly onto `worktree.default_branch`.
+
 ## 0.15.0 — Unit-Test Timing Audit (`rule0-test-audit`), SDID Layer 6 Hazards (`HAZ-*`), CLI Ergonomics & Release-Time Self-Checks
 
 - **Optional SDID Layer 6: Structured Hazard / FMEA Registry (`rule0/spec.py`, `rule0/config.py`, `rule0/guard.py`, `standards/SDID.md` — closes #34):**

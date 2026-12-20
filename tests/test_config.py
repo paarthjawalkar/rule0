@@ -434,6 +434,41 @@ class TestConfig(unittest.TestCase):
             )
             self.assertEqual(load_config(root, require_config=True).spec.hazards_dir, "spec/hazards")
 
+    def test_pr_refspec_template_subprocess_timeout_and_max_module_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"check_subprocess_timeout": True, "max_module_lines": 1500},
+                        "train": {"pr_refspec_template": "merge-requests/{pr}/head"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(root, require_config=True)
+            self.assertTrue(cfg.rule0.check_subprocess_timeout)
+            self.assertEqual(cfg.rule0.max_module_lines, 1500)
+            self.assertEqual(cfg.train.pr_refspec_template, "merge-requests/{pr}/head")
+
+            for bad in (
+                {"schema_version": "1.0", "rule0": {"check_subprocess_timeout": "yes"}},
+                {"schema_version": "1.0", "rule0": {"max_module_lines": 10}},
+                {"schema_version": "1.0", "rule0": {"max_module_lines": True}},
+                {"schema_version": "1.0", "train": {"pr_refspec_template": "pull/head"}},
+                {"schema_version": "1.0", "train": {"pr_refspec_template": "pull/{pr}/head extra"}},
+                {"schema_version": "1.0", "train": {"pr_refspec_template": "pull/{pr}:bad"}},
+                {"schema_version": "1.0", "train": {"pr_refspec_template": "pull/../{pr}/head"}},
+                {"schema_version": "1.0", "train": {"pr_refspec_template": "pull/{pr}/head/{extra}"}},
+                {"schema_version": "1.0", "train": {"pr_refspec_template": ""}},
+            ):
+                cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad!r}"):
+                    load_config(root, require_config=True)
+
 
 if __name__ == "__main__":
     unittest.main()

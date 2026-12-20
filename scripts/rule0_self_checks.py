@@ -299,8 +299,9 @@ def _run_git_tags(root: Path, args: List[str]) -> Tuple[Optional[List[str]], Opt
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=15.0,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()

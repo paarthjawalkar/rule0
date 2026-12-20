@@ -56,7 +56,9 @@
         "locked_clean_paths": { "type": "array", "items": { "type": "string" }, "default": [] },
         "ratchet_caps": { "type": "object", "description": "Keys in VALID_RATCHET_CATEGORIES mapped to non-negative integers." },
         "mutating_release_patterns": { "type": "array", "items": { "type": "string" }, "default": [] },
-        "full_sweep_patterns": { "type": "array", "items": { "type": "string" }, "default": [] }
+        "full_sweep_patterns": { "type": "array", "items": { "type": "string" }, "default": [] },
+        "check_subprocess_timeout": { "type": "boolean", "default": false },
+        "max_module_lines": { "type": ["integer", "null"], "minimum": 50, "default": null }
       }
     },
     "queue": {
@@ -89,7 +91,8 @@
         "guard_script": { "type": ["string", "null"], "default": null },
         "queue_script": { "type": ["string", "null"], "default": null },
         "test_command": { "type": ["array", "null"], "items": { "type": "string" }, "default": null },
-        "extra_validation_commands": { "type": "array", "items": { "type": ["array", "string"] }, "default": [] }
+        "extra_validation_commands": { "type": "array", "items": { "type": ["array", "string"] }, "default": [] },
+        "pr_refspec_template": { "type": "string", "default": "pull/{pr}/head" }
       }
     },
     "worktree": {

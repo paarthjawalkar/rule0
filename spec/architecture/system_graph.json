@@ -39,7 +39,7 @@
       "id": "spec_engine",
       "name": "SDID Clean-Room Spec Engine",
       "tier": "domain",
-      "purpose": "Validate 5-layer clean-room `spec/` repositories, compile deterministic indexes, enforce architectural import boundaries and module coverage, and retrieve minimal `--context-for` subgraphs.",
+      "purpose": "Validate 5-layer clean-room `spec/` repositories plus optional Layer 6 Hazard / FMEA registries (`spec/hazards/HAZ-*.md`), compile deterministic indexes, enforce architectural import boundaries and module coverage, and retrieve minimal `--context-for` subgraphs.",
       "depends_on": ["config_core", "ledger_engine"],
       "forbidden_deps": [
         "guard_engine",
@@ -48,7 +48,7 @@
         "worktree_runtime"
       ],
       "capabilities": ["CAP-003"],
-      "module_globs": ["rule0/spec.py"]
+      "module_globs": ["rule0/spec.py", "rule0/_spec_*.py"]
     },
     {
       "id": "guard_engine",
@@ -62,7 +62,7 @@
         "worktree_runtime"
       ],
       "capabilities": ["CAP-002"],
-      "module_globs": ["rule0/guard.py", "rule0/test_audit.py"]
+      "module_globs": ["rule0/guard.py", "rule0/_guard_*.py", "rule0/test_audit.py"]
     },
     {
       "id": "queue_tracker",

@@ -152,6 +152,81 @@ class TestTrainSweep(unittest.TestCase):
             self.assertTrue(any(c == ["npm", "test"] for c in calls))
             self.assertFalse(any("pytest" in str(x) for c in calls for x in c))
 
+    def test_custom_pr_refspec_template_and_default_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "train": {
+                            "pr_refspec_template": "merge-requests/{pr}/head",
+                            "test_command": ["echo", "ok"],
+                        },
+                        "worktree": {"default_branch": "develop"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(root, require_config=True)
+            calls: list[list[str]] = []
+
+            def runner(cmd, cwd, env):
+                calls.append(list(cmd))
+                if cmd[:2] == ["git", "status"]:
+                    return CommandResult(0, stdout="")
+                if cmd[:3] == ["git", "symbolic-ref", "--short"]:
+                    return CommandResult(1, stdout="")
+                if cmd[:3] == ["git", "rev-parse", "--verify"] and cmd[3] == "origin/develop":
+                    return CommandResult(0, stdout="dev000\n")
+                if cmd[:3] == ["git", "rev-parse", "--verify"] and cmd[3] == "origin/integrate/train":
+                    return CommandResult(0, stdout="base111\n")
+                if cmd[:3] == ["git", "rev-list", "--count"]:
+                    return CommandResult(0, stdout="0\n")
+                if cmd[:2] == ["git", "show-ref"]:
+                    return CommandResult(1)
+                if cmd[:2] == ["git", "log"]:
+                    return CommandResult(0, stdout="")
+                if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "HEAD":
+                    return CommandResult(0, stdout="merged222\n")
+                return CommandResult(0, stdout="ok")
+
+            res = run_sweep(
+                prs=[17],
+                base="integrate/train",
+                push=False,
+                skip_retarget=True,
+                repo_dir=root,
+                config=cfg,
+                runner=runner,
+            )
+            self.assertEqual(res["merged_prs"], [17])
+            self.assertIn(["git", "fetch", "origin", "merge-requests/17/head:pr-17"], calls)
+            self.assertTrue(any(c[:4] == ["git", "rev-parse", "--verify", "origin/develop"] for c in calls))
+
+            # Custom default_branch sync merge must NOT count toward drift_cap_prs, and sweeping onto it must fail
+            from rule0.train import _count_prs_ahead_of_main, _validate_inputs
+
+            def log_runner(cmd, cwd, env):
+                return CommandResult(
+                    0,
+                    stdout="Merge origin/trunk into integrate/train\nMerge PR #42 into integrate/train\n",
+                )
+
+            self.assertEqual(_count_prs_ahead_of_main(log_runner, root, "HEAD", "origin/trunk"), 1)
+            with self.assertRaises(TrainSweepError):
+                _validate_inputs(
+                    [1],
+                    "trunk",
+                    0,
+                    5,
+                    [],
+                    push=False,
+                    dry_run=True,
+                    default_branch="trunk",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
