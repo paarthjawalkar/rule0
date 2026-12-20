@@ -2,6 +2,11 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.9.1 — Micro-`ssc` Follow-Up Harvest in Adapter Rules, Train & `ssc`
+
+- **Micro-`ssc` Follow-Up Harvest (`adapters/antigravity/rules/AGENTS.md`, `skills/pr-integration-train/SKILL.md`, `skills/session-shutdown-check/SKILL.md`):**
+  - Added Rule 7 to `adapters/antigravity/rules/AGENTS.md`, updated `pr-integration-train` Step 6 to harvest actionable `Follow-ups / Unlogged Discoveries:` items into tracked GitHub issues with clickable URLs (or explicitly state `None`) before closing a train, and updated `ssc` to flag prose-only follow-up bullets lacking clickable issue URLs or explicit waivers (#11, #12).
+
 ## 0.9.0 — Surgical SDID Context Retrieval (`--context-for`)
 
 - **Surgical Pre-Edit Context Retrieval (`rule0/spec.py`, `standards/SDID.md`, `skills/spec-distill-and-audit/SKILL.md`):**
