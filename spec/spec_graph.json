@@ -179,6 +179,7 @@
       ],
       "source_issues": [
         "18",
+        "34",
         "4",
         "6"
       ],
@@ -293,7 +294,7 @@
     "spec/contracts/CONTRACT-002-release-and-upgrade.md"
   ],
   "coverage": {
-    "issue_count": 8,
+    "issue_count": 9,
     "issues": {
       "13": {
         "capabilities": [
@@ -326,6 +327,12 @@
       "30": {
         "capabilities": [
           "CAP-004"
+        ],
+        "decisions": []
+      },
+      "34": {
+        "capabilities": [
+          "CAP-003"
         ],
         "decisions": []
       },
@@ -445,6 +452,7 @@
       "17",
       "18",
       "30",
+      "34",
       "35",
       "4",
       "6"

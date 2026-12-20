@@ -84,6 +84,7 @@
 | `issue` | `17` | CAP-005 | - |
 | `issue` | `18` | CAP-003 | DEC-004 |
 | `issue` | `30` | CAP-004 | - |
+| `issue` | `34` | CAP-003 | - |
 | `issue` | `35` | CAP-002 | - |
 | `issue` | `4` | CAP-001, CAP-002, CAP-003 | - |
 | `issue` | `6` | CAP-003 | - |

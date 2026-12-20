@@ -96,6 +96,13 @@ spec/
 - `rule0/spec.py --compile-index` deterministically generates `spec/spec_graph.json` and `spec/SPEC_INDEX.md`.
 - `rule0/spec.py --check-index-fresh` fails closed if either compiled index is missing or stale.
 
+### Optional Layer 6 — `spec/hazards/HAZ-*.md` (Hazard / FMEA Registry)
+- Opt-in via `spec.hazards_dir` in `.agents/rule0.json` (or `--hazards-dir`) — or auto-discovered whenever `spec/hazards/` exists. Absent default `spec/hazards/` leaves 5-layer compiled indexes completely unchanged.
+- **Required frontmatter:** `id` (`HAZ-<DOMAIN>-<NN>`, matching filename stem, unique), `title`, `severity` (`critical` | `high` | `medium` | `low`), `status` (`mitigated` | `accepted_risk` | `open`), `affected_nodes` (non-empty list of node IDs in `system_graph.json`), `capabilities` (list of `CAP-*` IDs), `mitigated_by_decisions` (list of `DEC-*` IDs), `mitigating_contracts` (list of repo-relative existing contract paths), `verification_tests` (list of repo-relative existing test paths), `reopen_triggers` (non-empty list of conditions). Optional `tracking_issues` (issue IDs, ticket keys, or URLs).
+- **Fail-closed validation (`--check`):** rejects broken node/CAP/DEC/contract/test references (including path-traversal escapes), empty bodies, `status: mitigated` with empty `mitigated_by_decisions` or `verification_tests`, and `status: open` with `severity` in `critical`/`high` and empty `tracking_issues`.
+- **Safety-case readout (`--hazards`):** emits a subsystem-grouped Markdown table (or `--json`) ordered by severity then ID, and compiles into `SPEC_INDEX.md` / `spec_graph.json` whenever hazards are present.
+- **Automatic pre-edit injection (`--context-for`):** automatically includes all `HAZ-*` entries bound to matched nodes or capabilities under `## Hazards (FMEA — Do Not Reintroduce)`, and accepts direct `HAZ-*` IDs or `HAZ-*.md` paths.
+
 ---
 
 ## 4. Historical Provenance & Coverage Reconstruction

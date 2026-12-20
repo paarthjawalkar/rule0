@@ -1464,6 +1464,7 @@ def _audit_diff_new_module_spec_touch(
         f"{spec_rel}/contracts/",
         f"{spec_rel}/decisions/",
         f"{spec_rel}/schemas/",
+        f"{spec_rel}/hazards/",
     )
     has_layer_touch = any(p.startswith(layer_prefixes) for p in spec_touched)
     if has_graph_touch and has_layer_touch:
@@ -1472,7 +1473,7 @@ def _audit_diff_new_module_spec_touch(
     mods_str = ", ".join(sorted(new_strict_modules))
     layers_desc = (
         f"{spec_rel}/capabilities/, {spec_rel}/contracts/, "
-        f"{spec_rel}/decisions/, or {spec_rel}/schemas/"
+        f"{spec_rel}/decisions/, {spec_rel}/schemas/, or {spec_rel}/hazards/"
     )
     if not has_graph_touch and not has_layer_touch:
         return [

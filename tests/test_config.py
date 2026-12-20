@@ -421,10 +421,18 @@ class TestConfig(unittest.TestCase):
                 {"schema_version": "1.0", "test_audit": {"max_regression_pct": -5}},
                 {"schema_version": "1.0", "worktree": {"default_branch": "origin/"}},
                 {"schema_version": "1.0", "worktree": {"default_branch": "refs/heads/"}},
+                {"schema_version": "1.0", "spec": {"hazards_dir": ""}},
+                {"schema_version": "1.0", "spec": {"hazards_dir": 123}},
             ):
                 cfg_path.write_text(json.dumps(bad), encoding="utf-8")
                 with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad!r}"):
                     load_config(root, require_config=True)
+
+            cfg_path.write_text(
+                json.dumps({"schema_version": "1.0", "spec": {"hazards_dir": "spec/hazards"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(load_config(root, require_config=True).spec.hazards_dir, "spec/hazards")
 
 
 if __name__ == "__main__":

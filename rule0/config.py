@@ -243,6 +243,7 @@ class SpecConfig:
     module_coverage_ignore_globs: Tuple[str, ...] = DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS
     require_spec_touch_on_new_module: bool = False
     source_extensions: Tuple[str, ...] = DEFAULT_SPEC_SOURCE_EXTENSIONS
+    hazards_dir: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -399,6 +400,7 @@ _KNOWN_SPEC_KEYS = frozenset(
         "module_coverage_ignore_globs",
         "require_spec_touch_on_new_module",
         "source_extensions",
+        "hazards_dir",
     }
 )
 _KNOWN_TEST_AUDIT_KEYS = frozenset(
@@ -894,6 +896,9 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
 def _parse_spec_section(raw: Mapping[str, Any]) -> SpecConfig:
     _reject_unknown_keys(raw, _KNOWN_SPEC_KEYS, "spec")
     defaults = SpecConfig()
+    hazards_dir: Optional[str] = None
+    if raw.get("hazards_dir") is not None:
+        hazards_dir = _require_str(raw["hazards_dir"], "spec.hazards_dir")
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -925,6 +930,7 @@ def _parse_spec_section(raw: Mapping[str, Any]) -> SpecConfig:
         source_extensions=_parse_source_extensions(raw["source_extensions"])
         if "source_extensions" in raw
         else defaults.source_extensions,
+        hazards_dir=hazards_dir,
     )
 
 

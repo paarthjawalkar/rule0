@@ -1639,6 +1639,175 @@ class TestSpecGuard(unittest.TestCase):
                 res["errors"],
             )
 
+    def test_layer6_hazards_validation_index_readout_and_context_injection(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        import json as _json
+
+        from rule0.spec import check_index_fresh, compile_index, main as spec_main, query_spec_context, render_context_markdown
+
+        def _write_haz(root: Path, filename: str, content: str) -> Path:
+            hdir = root / "spec" / "hazards"
+            hdir.mkdir(parents=True, exist_ok=True)
+            hp = hdir / filename
+            hp.write_text(content, encoding="utf-8")
+            return hp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root)
+            # Get real node/cap/dec IDs from the fixture
+            base_res = validate_spec(root)
+            self.assertTrue(base_res["ok"], base_res["errors"])
+            self.assertEqual(base_res["hazards"], {})
+            node_id = next(iter(base_res["nodes"]))
+            cap_id = next(iter(base_res["capabilities"]))
+            dec_id = next(iter(base_res["decisions"]))
+            contract_rel = base_res["contracts"][0] if base_res["contracts"] else "spec/contracts/CONTRACT-001.md"
+            if not (root / contract_rel).is_file():
+                (root / contract_rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / contract_rel).write_text("# Contract\n", encoding="utf-8")
+            test_rel = "tests/test_haz.py"
+            (root / test_rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / test_rel).write_text("def test_ok():\n    pass\n", encoding="utf-8")
+
+            # Valid mitigated hazard + valid open medium hazard (tracking_issues optional for medium)
+            _write_haz(
+                root,
+                "HAZ-CORE-01.md",
+                "---\n"
+                "id: HAZ-CORE-01\n"
+                "title: Duplicate command replay on link drop\n"
+                "severity: critical\n"
+                "status: mitigated\n"
+                f"affected_nodes: [{node_id}]\n"
+                f"capabilities: [{cap_id}]\n"
+                f"mitigated_by_decisions: [{dec_id}]\n"
+                f"mitigating_contracts: [{contract_rel}]\n"
+                f"verification_tests: [{test_rel}]\n"
+                "reopen_triggers:\n"
+                "  - Retry logic added without idempotency keys\n"
+                "---\n\n"
+                "Replaying relative commands after timeout causes unintended drift.\n",
+            )
+            _write_haz(
+                root,
+                "HAZ-CORE-02.md",
+                "---\n"
+                "id: HAZ-CORE-02\n"
+                "title: Unbounded log growth under verbose telemetry\n"
+                "severity: medium\n"
+                "status: open\n"
+                f"affected_nodes: [{node_id}]\n"
+                "capabilities: []\n"
+                "mitigated_by_decisions: []\n"
+                "mitigating_contracts: []\n"
+                "verification_tests: []\n"
+                "reopen_triggers:\n"
+                "  - Telemetry rate raised above 10 Hz\n"
+                "---\n\n"
+                "Disk fills on long soak runs if rotation is disabled.\n",
+            )
+
+            res = validate_spec(root)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(sorted(res["hazards"].keys()), ["HAZ-CORE-01", "HAZ-CORE-02"])
+
+            comp = compile_index(root)
+            self.assertTrue(comp["ok"], comp["errors"])
+            self.assertTrue(check_index_fresh(root)["ok"])
+            graph_doc = _json.loads((root / "spec" / "spec_graph.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(graph_doc["hazards"]), 2)
+            self.assertEqual(graph_doc["hazards"][0]["id"], "HAZ-CORE-01")  # critical before medium
+            index_md = (root / "spec" / "SPEC_INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("## Hazard / FMEA Registry", index_md)
+
+            # --hazards CLI readout (Markdown & JSON)
+            md_buf = io.StringIO()
+            with redirect_stdout(md_buf):
+                rc_md = spec_main(["--repo-root", str(root), "--hazards"])
+            self.assertEqual(rc_md, 0)
+            self.assertIn(f"## Node: `{node_id}`", md_buf.getvalue())
+            self.assertIn("HAZ-CORE-01", md_buf.getvalue())
+
+            js_buf = io.StringIO()
+            with redirect_stdout(js_buf):
+                rc_js = spec_main(["--repo-root", str(root), "--hazards", "--json"])
+            self.assertEqual(rc_js, 0)
+            js_doc = _json.loads(js_buf.getvalue())
+            self.assertEqual(js_doc["hazards"]["count"], 2)
+            self.assertIn(node_id, js_doc["hazards"]["by_node"])
+
+            # --context-for injects hazards for owning node AND resolves direct HAZ-* ID with body
+            ctx_node = query_spec_context(root, [node_id], include_bodies=True)
+            self.assertTrue(ctx_node["ok"], ctx_node["errors"])
+            self.assertEqual([h["id"] for h in ctx_node["hazards"]], ["HAZ-CORE-01", "HAZ-CORE-02"])
+            self.assertIn("Replaying relative commands", ctx_node["hazards"][0]["body"])
+            ctx_md = render_context_markdown(ctx_node)
+            self.assertIn("## Hazards (FMEA — Do Not Reintroduce)", ctx_md)
+
+            ctx_haz = query_spec_context(root, ["HAZ-CORE-01"])
+            self.assertTrue(ctx_haz["ok"], ctx_haz["errors"])
+            self.assertEqual(ctx_haz["targets"][0]["matched_by"], "hazard_id")
+
+    def test_layer6_hazards_fail_closed_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root)
+            base_res = validate_spec(root)
+            node_id = next(iter(base_res["nodes"]))
+            cap_id = next(iter(base_res["capabilities"]))
+            dec_id = next(iter(base_res["decisions"]))
+            hdir = root / "spec" / "hazards"
+            hdir.mkdir(parents=True, exist_ok=True)
+
+            # Explicit configured hazards_dir missing on disk must fail closed
+            miss_res = validate_spec(root, hazards_dir="spec/missing_hazards")
+            self.assertFalse(miss_res["ok"])
+            self.assertTrue(any("[Hazards]" in e and "does not exist" in e for e in miss_res["errors"]))
+
+            # Broken refs, path escape, mitigated without tests/decs, open critical without tracking_issues
+            (hdir / "HAZ-BAD-01.md").write_text(
+                "---\n"
+                "id: HAZ-BAD-01\n"
+                "title: Broken mitigated hazard\n"
+                "severity: high\n"
+                "status: mitigated\n"
+                "affected_nodes: [no_such_node]\n"
+                "capabilities: [CAP-999]\n"
+                "mitigated_by_decisions: []\n"
+                "mitigating_contracts: [../escape.md]\n"
+                "verification_tests: []\n"
+                "reopen_triggers: [x]\n"
+                "---\n\nBody.\n",
+                encoding="utf-8",
+            )
+            (hdir / "HAZ-BAD-02.md").write_text(
+                "---\n"
+                "id: HAZ-BAD-02\n"
+                "title: Open critical without tracking issue\n"
+                "severity: critical\n"
+                "status: open\n"
+                f"affected_nodes: [{node_id}]\n"
+                f"capabilities: [{cap_id}]\n"
+                f"mitigated_by_decisions: [{dec_id}]\n"
+                "mitigating_contracts: []\n"
+                "verification_tests: [tests/does_not_exist.py]\n"
+                "reopen_triggers: [x]\n"
+                "---\n\nBody.\n",
+                encoding="utf-8",
+            )
+            bad_res = validate_spec(root)
+            self.assertFalse(bad_res["ok"])
+            joined = "\n".join(bad_res["errors"])
+            self.assertIn("unknown affected_node 'no_such_node'", joined)
+            self.assertIn("unknown capability 'CAP-999'", joined)
+            self.assertIn("escapes repo_root", joined)
+            self.assertIn("requires non-empty 'mitigated_by_decisions'", joined)
+            self.assertIn("requires non-empty 'verification_tests'", joined)
+            self.assertIn("verification_test does not exist", joined)
+            self.assertIn("requires non-empty 'tracking_issues'", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

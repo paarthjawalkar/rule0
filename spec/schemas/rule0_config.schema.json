@@ -141,7 +141,8 @@
         "enforce_module_coverage": { "type": "boolean", "default": false },
         "enforce_unique_module_ownership": { "type": "boolean", "default": false },
         "module_coverage_ignore_globs": { "type": "array", "items": { "type": "string" }, "default": ["**/__init__.py"] },
-        "require_spec_touch_on_new_module": { "type": "boolean", "default": false }
+        "require_spec_touch_on_new_module": { "type": "boolean", "default": false },
+        "hazards_dir": { "type": ["string", "null"], "default": null }
       }
     },
     "test_audit": {
