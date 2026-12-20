@@ -899,6 +899,76 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             ).stdout.strip()
             self.assertEqual(after_force, ".rule0/enforcement/git-hooks")
 
+    def test_install_hooks_refuses_sidelining_existing_git_hooks(self) -> None:
+        installer_src = Path(__file__).resolve().parent.parent / "enforcement" / "git-hooks"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            hooks_dst = root / ".rule0" / "enforcement" / "git-hooks"
+            shutil.copytree(installer_src, hooks_dst)
+
+            pre_commit = root / ".git" / "hooks" / "pre-commit"
+            pre_commit.parent.mkdir(parents=True, exist_ok=True)
+            pre_commit.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            r_block = subprocess.run(
+                ["sh", str(hooks_dst / "install_hooks.sh")],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_block.returncode, 0)
+            self.assertIn("pre-commit", r_block.stderr)
+            unset = subprocess.run(
+                ["git", "-C", str(root), "config", "--local", "--get", "core.hooksPath"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(unset.returncode, 0)
+            self.assertEqual(unset.stdout.strip(), "")
+
+            r_force = subprocess.run(
+                ["sh", str(hooks_dst / "install_hooks.sh"), "--force"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_force.returncode, 0, r_force.stderr)
+            configured = subprocess.run(
+                ["git", "-C", str(root), "config", "--local", "--get", "core.hooksPath"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(configured, ".rule0/enforcement/git-hooks")
+
+    def test_extra_check_commands_timeout_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": [],
+                            "check_runtime_airgap": False,
+                            "extra_check_command_timeout_seconds": 1,
+                            "extra_check_commands": [[sys.executable, "-c", "import time; time.sleep(5)"]],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            viols = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(
+                any("[ExtraCheckCommand]" in v and "timed out" in v for v in viols),
+                viols,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
