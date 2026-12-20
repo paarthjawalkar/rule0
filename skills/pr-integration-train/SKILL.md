@@ -38,5 +38,5 @@ Use when integrating `>= 2` open PRs instead of merging PRs one-by-one directly 
 5. **Present Manifest & Promote After Explicit Approval:**
    - Report merged PRs (`#N` + clickable URL + head SHA), deferred PRs, fixups, held Dependabot PRs, and validation results.
    - Upon explicit approval, promote via fast-forward (`git push origin HEAD:main`) or an integration PR merged strictly with `--merge` (never `--squash`), then wait for CI green.
-6. **Post-`main` Reconciliation & Teardown:**
-   - Verify constituent PRs transitioned to `MERGED`, clear transient queue lock labels (`in-progress:*`, `pr-open:*`, `integrated:train`), verify Dependabot auto-closed superseded PRs after `origin/main` advanced, and tear down the integration worktree cleanly via `close-the-worktree`.
+6. **Post-`main` Reconciliation, Follow-Up Harvest & Teardown:**
+   - Verify constituent PRs transitioned to `MERGED`, clear transient queue lock labels (`in-progress:*`, `pr-open:*`, `integrated:train`), verify Dependabot auto-closed superseded PRs after `origin/main` advanced, run the **Micro-`ssc` Follow-Up Harvest** (`standards/WORK_QUEUE_AND_TRAIN.md` §5.7) to file every actionable worker/subagent/audit `Follow-ups / Unlogged Discoveries:` item as a tracked GitHub issue with clickable URLs (or explicitly report `None` — never leave substantive discoveries as prose-only bullets), and tear down the integration worktree cleanly via `close-the-worktree`.
