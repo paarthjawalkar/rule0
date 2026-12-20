@@ -284,6 +284,51 @@ class TestTrainSweep(unittest.TestCase):
             for gcmd in guard_cmds:
                 g_parser.parse_args(gcmd[2:])
 
+    def test_missing_configured_queue_script_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / ".agents").mkdir()
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.write_text(
+                json.dumps({"schema_version": "1.0", "train": {"queue_script": "scripts/missing_queue.py"}}),
+                encoding="utf-8",
+            )
+            cfg = load_config(root, config_path=cfg_path, require_config=True)
+
+            def runner(cmd, cwd, env):
+                if cmd[:2] == ["git", "status"]:
+                    return CommandResult(0, stdout="")
+                if cmd[:3] == ["git", "symbolic-ref", "--short"]:
+                    return CommandResult(0, stdout="origin/main\n")
+                if cmd[:3] == ["git", "rev-parse", "--verify"] and cmd[3] == "origin/integrate/train":
+                    return CommandResult(0, stdout="base111\n")
+                if cmd[:3] == ["git", "rev-list", "--count"]:
+                    return CommandResult(0, stdout="0\n")
+                if cmd[:2] == ["git", "show-ref"]:
+                    return CommandResult(1)
+                if cmd[:2] == ["git", "log"]:
+                    return CommandResult(0, stdout="")
+                if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "HEAD":
+                    return CommandResult(0, stdout="merged222\n")
+                return CommandResult(0, stdout="ok")
+
+            # 1. Fails closed during retarget-pr
+            with self.assertRaisesRegex(TrainSweepError, "queue_script not found"):
+                run_sweep(prs=[1], base="integrate/train", push=False, repo_dir=root, config=cfg, runner=runner)
+
+            # 2. Fails closed during mark-integrated even when skip_retarget=True
+            with self.assertRaisesRegex(TrainSweepError, "queue_script not found"):
+                run_sweep(
+                    prs=[1],
+                    base="integrate/train",
+                    mark_integrated=["5"],
+                    push=True,
+                    skip_retarget=True,
+                    repo_dir=root,
+                    config=cfg,
+                    runner=runner,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1045,7 +1045,17 @@ def claim_issue(
     new_labels = sorted((labels - set(TRANSIENT_LOCK_LABELS)) | {lock_label})
     eff_tracker.update_issue(str(issue_key), labels=new_labels)
     eff_tracker.add_comment(str(issue_key), f"Claimed (`{lock_label}`) on branch `{branch}`.")
-    return {"number": issue_key, "claimed_label": lock_label, "branch": branch, "labels": new_labels}
+    return {
+        "number": issue_key,
+        "claimed_label": lock_label,
+        "branch": branch,
+        "labels": new_labels,
+        **(
+            {"bootstrap_commands": dict(cfg.queue.bootstrap_commands)}
+            if cfg.queue.bootstrap_commands
+            else {}
+        ),
+    }
 
 
 def _git_verify_commit_on_ref(repo_dir: Path, commit: str, ref: str) -> None:
@@ -1622,7 +1632,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         elif args.command == "dispatch-plan":
             q = list_queue(target, cfg, "", tracker=tracker)
-            out = {"queue": q, **({"host_resources": probe_host_resources()} if args.with_host_resources else {})}
+            out = {
+                "queue": q,
+                **(
+                    {"bootstrap_commands": dict(cfg.queue.bootstrap_commands)}
+                    if cfg.queue.bootstrap_commands
+                    else {}
+                ),
+                **({"host_resources": probe_host_resources()} if args.with_host_resources else {}),
+            }
         else:
             raise WorkQueueError(f"Unknown command: {args.command}")
     except (WorkQueueError, ValueError) as exc:

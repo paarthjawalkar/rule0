@@ -211,7 +211,7 @@ def _check_dockerignore_airgap(
     return violations
 
 
-_AST_CACHE_VERSION = 3
+_AST_CACHE_VERSION = 4
 
 
 def _guard_cache_key(cfg: ProjectConfig) -> str:
@@ -696,6 +696,19 @@ def build_adoption_advice(
                     "suggestion": "Run `rule0-split-audit` against train/eval manifests and lock `train_groups` on promoted checkpoints.",
                 }
             )
+        if cfg.ledger.default_markdown_relpath and not (root / cfg.ledger.default_markdown_relpath).is_file():
+            recommendations.append(
+                {
+                    "id": "ledger_markdown_summary",
+                    "level": 2,
+                    "reason": (
+                        f"Experiment ledger(s) found but configured summary `{cfg.ledger.default_markdown_relpath}` is missing."
+                    ),
+                    "suggestion": (
+                        f"Render a deterministic summary with `rule0-ledger --ledger <path> --render-markdown {cfg.ledger.default_markdown_relpath}`."
+                    ),
+                }
+            )
 
     # 8. Unit-test timing bloat & inefficiency audit
     if cfg.test_audit.max_total_seconds is None and cfg.test_audit.max_test_seconds is None:
@@ -831,8 +844,14 @@ def audit_repo_rule0_invariants(
 
     ledger_files = _discover_ledger_files(root, cfg)
     if ledger_files:
-        from rule0.ledger import audit_ledger_prf1, audit_ledger_split_provenance
+        from rule0.ledger import (
+            LOCKED_CHECKPOINTS_FILENAME,
+            audit_ledger_prf1,
+            audit_ledger_split_provenance,
+            verify_locked_checkpoints,
+        )
 
+        env_vault = os.environ.get(cfg.ledger.vault_root_env_var, "").strip()
         for lp in ledger_files:
             try:
                 if cfg.ledger.require_split_audit_for_promoted:
@@ -844,6 +863,15 @@ def audit_repo_rule0_invariants(
                     )
                 if cfg.ledger.check_prf1_consistency:
                     violations.extend(audit_ledger_prf1(lp))
+                if (lp.parent / LOCKED_CHECKPOINTS_FILENAME).is_file():
+                    lock_res = verify_locked_checkpoints(
+                        lp.parent,
+                        vault_root=Path(env_vault) if env_vault else (lp.parent / ".vault_unset"),
+                        ledger_filename=lp.name,
+                        require_vault_files=bool(env_vault),
+                    )
+                    for issue in lock_res.get("issues", ()):
+                        violations.append(f"[LockedCheckpointIntegrity] {issue}")
             except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                 violations.append(
                     f"[LedgerAuditFailClosed] Failed auditing ledger {lp.relative_to(root).as_posix()}: {exc}"

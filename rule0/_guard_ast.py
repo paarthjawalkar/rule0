@@ -115,7 +115,7 @@ def _call_terminates(node: ast.AST) -> bool:
     fn = node.func
     if isinstance(fn, ast.Attribute) and fn.attr in {"exit", "_exit", "abort"}:
         return True
-    if isinstance(fn, ast.Name) and fn.id in {"exit", "SystemExit"}:
+    if isinstance(fn, ast.Name) and fn.id == "exit":
         return True
     return False
 
@@ -159,12 +159,28 @@ def _stmt_always_exits(stmt: ast.stmt) -> bool:
     return False
 
 
+def _expr_contains_yield(expr: Optional[ast.AST]) -> bool:
+    if expr is None:
+        return False
+    stack: List[ast.AST] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.Yield, ast.YieldFrom)):
+            return True
+        if isinstance(cur, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
 def _stmt_may_escape_without_exit(stmt: ast.stmt, *, inside_loop: bool = False) -> bool:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return False
     if isinstance(stmt, ast.Return):
         return True
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
+    if isinstance(stmt, ast.Expr) and _expr_contains_yield(stmt.value):
+        return True
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and _expr_contains_yield(stmt.value):
         return True
     if isinstance(stmt, (ast.Break, ast.Continue)):
         return not inside_loop

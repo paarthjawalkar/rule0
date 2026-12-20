@@ -308,7 +308,12 @@ def _retarget_and_merge_pr(
     pr_refspec_template: str = "pull/{pr}/head",
     config_path: Optional[Path] = None,
 ) -> str:
-    if queue_script is not None and queue_script.is_file():
+    if queue_script is not None:
+        if not queue_script.is_file():
+            raise TrainSweepError(
+                f"Configured queue_script not found: {queue_script}",
+                details={"failed_pr": pr, "stage": "retarget-pr"},
+            )
         retarget_cmd = [python_exe, str(queue_script)]
         if config_path is not None:
             retarget_cmd.extend(["--config", str(config_path)])
@@ -552,6 +557,11 @@ def run_sweep(
     marked_issues: List[str] = []
     if clean_issues:
         eff_q = _resolve_helper_script(resolved_repo, cfg.train.queue_script, "queue.py")
+        if not eff_q.is_file():
+            raise TrainSweepError(
+                f"Configured queue_script not found: {eff_q}",
+                details={"stage": "mark-integrated"},
+            )
         cmd = [py, str(eff_q)]
         if cfg.config_path is not None:
             cmd.extend(["--config", str(cfg.config_path)])

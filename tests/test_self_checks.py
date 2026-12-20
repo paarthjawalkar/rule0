@@ -654,6 +654,26 @@ class TestRule0SelfChecks(unittest.TestCase):
             viols = self.self_checks.audit_repo(root, None)
             self.assertTrue(any("[SelfCheckCLISeamTest]" in v and "test_seam.py" in v for v in viols), viols)
 
+    def test_unused_config_field_self_check_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_minimal_repo(root)
+            (root / "rule0" / "config.py").write_text(
+                "from dataclasses import dataclass\n"
+                "@dataclass(frozen=True)\n"
+                "class LedgerConfig:\n"
+                "    used_key: bool = True\n"
+                "    dead_key: bool = False\n",
+                encoding="utf-8",
+            )
+            (root / "rule0" / "guard.py").write_text("X = 'used_key'\n", encoding="utf-8")
+            viols = self.self_checks.audit_repo(root, None)
+            self.assertTrue(
+                any("[SelfCheckUnusedConfigField]" in v and "LedgerConfig.dead_key" in v for v in viols),
+                viols,
+            )
+            self.assertFalse(any("used_key" in v for v in viols), viols)
+
 
 if __name__ == "__main__":
     unittest.main()

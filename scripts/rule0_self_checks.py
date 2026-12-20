@@ -833,6 +833,61 @@ def _check_no_hardcoded_origin_main(root: Path, violations: List[str]) -> None:
             )
 
 
+CONSUMER_SCRIPT_CONFIG_FIELDS: frozenset[Tuple[str, str]] = frozenset(
+    {
+        ("LedgerConfig", "mlflow_uri_env_var"),
+        ("LedgerConfig", "provenance_watch_paths"),
+    }
+)
+_CONFIG_SECTION_CLASSES: Tuple[str, ...] = (
+    "Rule0Config",
+    "QueueConfig",
+    "TrainConfig",
+    "WorktreeConfig",
+    "LedgerConfig",
+    "SpecConfig",
+    "TestAuditConfig",
+)
+
+
+def _check_config_fields_consumed(root: Path, violations: List[str]) -> None:
+    rule0_dir = root / "rule0"
+    cfg_path = rule0_dir / "config.py"
+    if not cfg_path.is_file():
+        return
+    try:
+        cfg_tree = ast.parse(cfg_path.read_text(encoding="utf-8"), filename="config.py")
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        violations.append(f"[SelfCheckUnusedConfigField] Failed parsing rule0/config.py: {exc}")
+        return
+    other_chunks: List[str] = []
+    for py_file in sorted(rule0_dir.glob("*.py")):
+        if py_file.name == "config.py":
+            continue
+        try:
+            other_chunks.append(py_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+    if not other_chunks:
+        return
+    other_source = "\n".join(other_chunks)
+
+    for node in cfg_tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name not in _CONFIG_SECTION_CLASSES:
+            continue
+        for stmt in node.body:
+            if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                continue
+            fname = stmt.target.id
+            if fname.startswith("_") or (node.name, fname) in CONSUMER_SCRIPT_CONFIG_FIELDS:
+                continue
+            if not re.search(rf"\b{re.escape(fname)}\b", other_source):
+                violations.append(
+                    f"[SelfCheckUnusedConfigField] {node.name}.{fname} is never referenced in rule0/*.py "
+                    "outside config.py (wire it, remove it, or document it in CONSUMER_SCRIPT_CONFIG_FIELDS)"
+                )
+
+
 def audit_repo(repo_root: Path, config: Any) -> List[str]:
     """Run all `rule0` self-enforcement invariants."""
     _ = config
@@ -858,5 +913,6 @@ def audit_repo(repo_root: Path, config: Any) -> List[str]:
     _check_cli_script_sys_path_bootstrap(root, violations)
     _check_cli_uses_argparse(root, violations)
     _check_mocked_cli_seam_tests(root, violations)
+    _check_config_fields_consumed(root, violations)
     _check_no_hardcoded_origin_main(root, violations)
     return violations
