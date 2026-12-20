@@ -5,7 +5,8 @@ Prevents correlated/duplicate records from leaking between training and evaluati
     missing files/labels, or empty splits.
   - Group-key disjointness via a record field or repo-supplied `group_fn`.
   - Optional perceptual/near-duplicate hook (e.g., 64-bit dHash hex strings + Hamming radius).
-  - Canonical `split_audit` provenance block with tamper-evident `audit_sha256`.
+  - Canonical `split_audit` provenance block with an unkeyed SHA-256 integrity checksum
+    (`audit_sha256`, detects accidental edits or corruption — not cryptographic anti-tamper).
   - Checkpoint-side `eval_groups ∩ locked_train_groups == ∅` verification even when training
     media lives on an offline drive.
 """

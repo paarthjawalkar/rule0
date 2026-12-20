@@ -1310,6 +1310,116 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             self.assertTrue(is_mut2)
             self.assertTrue(force_full2)
 
+    def test_tightened_ast_guard_control_flow_logging_subprocess_variants_and_single_file_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src"],
+                            "strict_src_dirs": ["src"],
+                            "check_subprocess_timeout": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "src" / "handlers.py").write_text(
+                "import json, sys\n"
+                "def cond_raise(debug):\n"
+                "    try:\n"
+                "        return 1\n"
+                "    except Exception:\n"
+                "        if debug:\n"
+                "            raise\n"
+                "        return 0\n"
+                "def nested_raise():\n"
+                "    try:\n"
+                "        return 1\n"
+                "    except Exception:\n"
+                "        def inner():\n"
+                "            raise ValueError('x')\n"
+                "        return inner\n"
+                "def exhaustive_exit(cond):\n"
+                "    try:\n"
+                "        return 1\n"
+                "    except Exception:\n"
+                "        if cond:\n"
+                "            raise\n"
+                "        else:\n"
+                "            sys.exit(1)\n"
+                "def generic_swallow():\n"
+                "    i = 0\n"
+                "    results = []\n"
+                "    try:\n"
+                "        json.loads('{')\n"
+                "    except json.JSONDecodeError:\n"
+                "        i += 1\n"
+                "        results.append(None)\n"
+                "def tracked_ok():\n"
+                "    errors = []\n"
+                "    failed_count = 0\n"
+                "    sink = []\n"
+                "    try:\n"
+                "        json.loads('{')\n"
+                "    except json.JSONDecodeError:\n"
+                "        errors.append('bad')\n"
+                "    try:\n"
+                "        json.loads('{')\n"
+                "    except json.JSONDecodeError:\n"
+                "        failed_count += 1\n"
+                "    try:\n"
+                "        json.loads('{')\n"
+                "    except json.JSONDecodeError as exc:\n"
+                "        sink.append(exc)\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "subprocs.py").write_text(
+                "import subprocess\n"
+                "from subprocess import run as srun\n"
+                "def f():\n"
+                "    subprocess.check_output(['echo', 'a'])\n"
+                "    subprocess.check_call(['echo', 'b'])\n"
+                "    subprocess.call(['echo', 'c'])\n"
+                "    srun(['echo', 'd'])\n"
+                "    subprocess.Popen(['echo', 'ok'])\n",
+                encoding="utf-8",
+            )
+
+            viols = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[BroadExcept]" in v and "handlers.py:5" in v for v in viols), viols)
+            self.assertTrue(any("[BroadExcept]" in v and "handlers.py:12" in v for v in viols), viols)
+            self.assertFalse(any("handlers.py:19" in v for v in viols), viols)
+            self.assertTrue(any("[SilentSwallower]" in v and "handlers.py:29" in v for v in viols), viols)
+            self.assertFalse(any("handlers.py:38" in v or "handlers.py:42" in v or "handlers.py:46" in v for v in viols), viols)
+
+            self.assertTrue(any("[SubprocessNoTimeout]" in v and "subprocs.py:4" in v and "check_output" in v for v in viols), viols)
+            self.assertTrue(any("[SubprocessNoTimeout]" in v and "subprocs.py:5" in v and "check_call" in v for v in viols), viols)
+            self.assertTrue(any("[SubprocessNoTimeout]" in v and "subprocs.py:6" in v and "subprocess.call" in v for v in viols), viols)
+            self.assertTrue(any("[SubprocessNoTimeout]" in v and "subprocs.py:7" in v and "subprocess.run" in v for v in viols), viols)
+            self.assertFalse(any("subprocs.py:8" in v for v in viols), viols)
+
+            # Single .py file entry in scan_dirs must work for untracked files in --check-diff
+            root2 = Path(td) / "single_file_repo"
+            root2.mkdir()
+            _init_git_repo(root2)
+            (root2 / ".agents").mkdir()
+            (root2 / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"scan_dirs": ["app.py"], "strict_src_dirs": ["app.py"]}}),
+                encoding="utf-8",
+            )
+            (root2 / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root2), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root2), "commit", "-m", "init"], check=True, capture_output=True)
+            (root2 / "app.py").write_text("def bad():\n    try:\n        return 1\n    except Exception:\n        return 0\n", encoding="utf-8")
+            diff_v = audit_diff_rule0_invariants(root2, base_ref="HEAD")
+            self.assertTrue(any("[Diff BroadExcept]" in v and "app.py:4" in v for v in diff_v), diff_v)
+
 
 if __name__ == "__main__":
     unittest.main()

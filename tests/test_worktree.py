@@ -156,6 +156,51 @@ class TestWorktreeCleanup(unittest.TestCase):
             self.assertEqual(len(audit["safe_merged_clean"]), 1)
             self.assertEqual(audit["safe_merged_clean"][0]["branch"], "feat/dev-merged")
 
+    def test_bootstrap_repo_root_overrides_workspace_paths_and_format_plain(self) -> None:
+        import io
+        import json
+        from unittest.mock import patch
+        from rule0 import bootstrap as bs
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo_a = base / "repo_a"
+            repo_b = base / "repo_b"
+            for r, name in ((repo_a, "repo-a"), (repo_b, "repo-b")):
+                r.mkdir()
+                _git(r, "init", "-b", "main")
+                _git(r, "config", "user.email", "t@e.com")
+                _git(r, "config", "user.name", "T")
+                (r / ".agents").mkdir()
+                (r / ".agents" / "rule0.json").write_text(
+                    json.dumps({"schema_version": "1.0", "repo_name": name}),
+                    encoding="utf-8",
+                )
+                (r / "f.txt").write_text("1\n", encoding="utf-8")
+                _git(r, "add", "-A")
+                _git(r, "commit", "-m", "init")
+
+            stdin_payload = json.dumps({"workspacePaths": [str(repo_a)]})
+            buf_plain = io.StringIO()
+            with (
+                patch("sys.stdin", io.StringIO(stdin_payload)),
+                patch("sys.stdin.isatty", return_value=False),
+                patch("sys.stdout", buf_plain),
+            ):
+                rc = bs.main(["--repo-root", str(repo_b), "--no-fetch", "--format", "plain"])
+            self.assertEqual(rc, 0)
+            out_plain = json.loads(buf_plain.getvalue())
+            self.assertNotIn("injectSteps", out_plain)
+            self.assertEqual(out_plain["repo"], "repo-b")
+            self.assertIn("repo=repo-b", out_plain["summary"])
+
+            # Default --format auto preserves injectSteps + summary and still honors --repo-root
+            payload_override = {"workspacePaths": [str(repo_a)], "cwd": str(repo_b)}
+            payload_override["workspacePaths"] = [str(repo_b)]
+            out_auto = bs.bootstrap_worktree_session(payload_override, fetch=False)
+            self.assertIn("injectSteps", out_auto)
+            self.assertIn("repo=repo-b", out_auto["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

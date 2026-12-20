@@ -2,7 +2,7 @@
 
 `rule0` is designed **universal-first**: ~85% of the repository works in **any** coding agent harness (Antigravity, Devin, OpenAI Codex, Claude Code, Cursor, Windsurf, Copilot, or plain developer CLI) with zero vendor lock-in.
 
-> **Fastest Path (AI Agent Cold Start):** Inside your target repository, tell your coding agent: *"Attach `https://github.com/rwalsh849/rule0.git` at `.rule0` pinned to `v0.16.0` and execute `.rule0/skills/adopt-rule0/SKILL.md` end-to-end (architecture discovery, `.agents/rule0.json`, `--baseline-report` + one-way brownfield ratchets, starter `docs/agents/DOMAIN_PROBES.md`, Git hooks, and Dev-Governance Air-Gap), then stop for my review before committing."*
+> **Fastest Path (AI Agent Cold Start):** Inside your target repository, tell your coding agent: *"Attach `https://github.com/rwalsh849/rule0.git` at `.rule0` pinned to `v0.16.1` and execute `.rule0/skills/adopt-rule0/SKILL.md` end-to-end (architecture discovery, `.agents/rule0.json`, `--baseline-report` + one-way brownfield ratchets, starter `docs/agents/DOMAIN_PROBES.md`, Git hooks, and Dev-Governance Air-Gap), then stop for my review before committing."*
 
 ---
 
@@ -12,16 +12,16 @@ Mount `rule0` at `.rule0/` inside a consumer repository, pinned to an explicit S
 
 ```bash
 git submodule add https://github.com/rwalsh849/rule0.git .rule0
-git -C .rule0 checkout v0.16.0
+git -C .rule0 checkout v0.16.1
 ```
 
 > **Alternative (No Submodule — `pip` / `uvx`):** Install the pure-stdlib console scripts (`rule0-guard`, `rule0-test-audit`, `rule0-spec`, `rule0-ledger`, `rule0-split-audit`, `rule0-queue`, `rule0-train`, `rule0-worktree`, `rule0-bootstrap`) directly from the pinned tag if you avoid Git submodules:
 > ```bash
-> pip install "git+https://github.com/rwalsh849/rule0.git@v0.16.0"
+> pip install "git+https://github.com/rwalsh849/rule0.git@v0.16.1"
 > # or ephemeral:
-> uvx --from "git+https://github.com/rwalsh849/rule0.git@v0.16.0" rule0-guard --repo-root . --check
+> uvx --from "git+https://github.com/rwalsh849/rule0.git@v0.16.1" rule0-guard --repo-root . --check
 > ```
-> *(`pip` / `uvx` installs the Python CLIs only; Markdown `standards/`, `skills/`, and portable Git hooks still come from mounting `.rule0/`, while CI can call the hosted `rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.16.0` workflow directly.)*
+> *(`pip` / `uvx` installs the Python CLIs only; Markdown `standards/`, `skills/`, and portable Git hooks still come from mounting `.rule0/`, while CI can call the hosted `rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.16.1` workflow directly with `rule0_path: ""` and optional `rule0_ref: v0.16.1`.)*
 
 For existing ("brownfield") repositories or first-time setup, run the Cold-Start Onboarding skill ([`skills/adopt-rule0/SKILL.md`](skills/adopt-rule0/SKILL.md)) and `python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json` to generate `.agents/rule0.json`, a tailored `docs/agents/DOMAIN_PROBES.md`, and decreasing-only brownfield ratchets (`locked_clean_paths` + `ratchet_caps`) without weakening `--check-diff` on new code.
 
@@ -39,9 +39,10 @@ For GitHub Actions CI, either call the hosted reusable workflow directly:
 ```yaml
 jobs:
   rule0:
-    uses: rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.16.0
+    uses: rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.16.1
     with:
-      rule0_path: .rule0
+      rule0_path: .rule0 # or "" to install rule0 via pip from rule0_ref
+      rule0_ref: v0.16.1
 ```
 or copy `.rule0/enforcement/github-actions/rule0-ci.yml` into your own `.github/workflows/` (GitHub Actions only allows `workflow_call` targets directly inside `.github/workflows/`).
 
@@ -58,13 +59,13 @@ or copy `.rule0/enforcement/github-actions/rule0-ci.yml` into your own `.github/
 | :--- | :--- | :--- |
 | **Always-on operational rules** | Consumer root `AGENTS.md` pointing to `.rule0/standards/*.md` | Read natively by Antigravity, Devin, Codex, Cursor, Copilot, etc. For harnesses reading `CLAUDE.md`, add a 1-line `CLAUDE.md` referencing `AGENTS.md`. |
 | **On-demand workflows / playbooks** | `.rule0/skills/<name>/SKILL.md` | Natively discovered by Open Agent Skills harnesses (Antigravity via `.agents/skills.json`, Codex, Claude Code, Cursor); directly usable as plain-Markdown playbooks in Devin or any other harness. |
-| **Mechanical Rule 0 gates** | `rule0/guard.py` + `enforcement/git-hooks/` + `enforcement/github-actions/` | Runs automatically on every `git commit`, `git push`, and PR CI run — regardless of which agent or human authored the diff. |
+| **Mechanical Rule 0 gates** | `rule0/guard.py` + `enforcement/git-hooks/` + `enforcement/github-actions/` | Runs automatically on every `git commit`, `git push`, and PR CI run — regardless of which agent or human authored the diff. Built-in AST rules target Python; polyglot repos wrap `tsc`/`eslint`/`clippy` via `extra_check_commands`. |
 | **Test timing & inefficiency audit** | `rule0/test_audit.py` (`rule0-test-audit`) | Enforces suite/per-test timing budgets, baseline regression ratchets, and static anti-patterns for Python (`--run-unittest --check-static`) or polyglot suites (`--junit-xml` from `pytest`, Vitest, Jest, Go, Cargo). |
 | **SDID spec guard** | `rule0/spec.py` + `standards/SDID.md` | Validates clean-room `spec/` DAG, schemas, capabilities, decisions, and compiled indexes deterministically. |
 | **Cold-context diff review** | `skills/rule0-diff-audit/SKILL.md` | Dispatch via whatever fresh-context mechanism the harness offers (read-only subagent, second review session, or PR review bot). |
-| **Optional `SessionStart` bootstrap** | `rule0/bootstrap.py` (`rule0-bootstrap`) | Wire as an optional `SessionStart` hook or CLI check to emit `.env.local` summaries (and opt-in `worktree.auto_sync_fresh_worktree` sync). |
+| **Optional `SessionStart` bootstrap** | `rule0/bootstrap.py` (`rule0-bootstrap`) | Wire as an optional `SessionStart` hook or CLI check to emit `.env.local` summaries (and opt-in `worktree.auto_sync_fresh_worktree` sync). Pass `--format plain` for vendor-neutral JSON without Antigravity's `injectSteps` wrapper. |
 | **Parallel multi-worker SDLC** | `standards/WORK_QUEUE_AND_TRAIN.md` + `skills/work-queue/SKILL.md` | Stateless remote cloud sessions (Devin, Antigravity Cloud, Codex Cloud) pull `greenlit:cloud` / `greenlit:cloud-draft` issues and open PRs targeting `integrate/train`. |
-| **Harness-native extras** | `adapters/<harness>/` | Optional. Currently ships [`adapters/antigravity/`](adapters/antigravity/) for Antigravity lifecycle hooks (`PreInvocation`/`PreToolUse`/`Stop`), plugin manifest, and `/swarm` Mode A orchestration. |
+| **Harness-native extras** | `adapters/<harness>/` | Optional. Currently ships [`adapters/antigravity/`](adapters/antigravity/) for Antigravity lifecycle hooks (`PreInvocation`/`PreToolUse`/`Stop` — `Stop` is a single-bounce nudge while Git hooks/CI are the airtight gates), plugin manifest, and `/swarm` Mode A orchestration. `worktree.harness_state_dir` is an opt-in Antigravity conversation-DB reader (default `None`). |
 
 ---
 

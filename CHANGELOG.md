@@ -2,6 +2,34 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.16.1 — Cold-Audit Fixes: `train`/`queue` `--config` Ordering, Stdlib `queue` Shadowing, Non-Submodule CI, Tightened AST Guard & Docs Hygiene
+
+- **CLI Integration & Direct-Script `sys.path` Fixes (`rule0/train.py`, `rule0/queue.py`, `rule0/guard.py`, `scripts/rule0_self_checks.py` — closes #42):**
+  - Fixed `v0.16.0` regression where `rule0/train.py` appended `--config <path>` *after* `queue.py` subcommands (`retarget-pr`, `mark-integrated`); `--config` now precedes the subcommand, backed by a real `queue.build_parser()` / `guard.build_parser()` seam test in `tests/test_train.py`.
+  - Exposed top-level `build_parser()` in `rule0/guard.py`.
+  - Stripped `_THIS_DIR` (`rule0/`) from `sys.path` in all 7 remaining CLIs (`guard.py`, `spec.py`, `ledger.py`, `queue.py`, `train.py`, `worktree.py`, `bootstrap.py`) to match `rule0/test_audit.py` so `rule0/queue.py` can never shadow stdlib `queue` when invoked as a direct script, and enforced this check in `scripts/rule0_self_checks.py` (`[SelfCheckCLIBootstrap]`).
+  - Fixed `queue.py` `resolve_issues()` to interpolate `default_branch` / `base_ref` instead of hardcoding ``Resolved on `main` ``.
+- **Non-Submodule Support in Hosted & Template CI Workflow (`.github/workflows/rule0-ci.yml`, `enforcement/github-actions/rule0-ci.yml`, `README.md`, `HARNESS_INTEGRATION.md` — closes #43):**
+  - Added optional `rule0_ref` input (passed via `env:` and strictly validated) so consumers without a `.rule0` submodule can call the reusable workflow with `rule0_path: ""` and install `rule0` from the pinned tag via `pip` while keeping fail-closed submodule checks when a submodule path exists or is declared in `.gitmodules`.
+- **Tightened AST Guard & Modularized `rule0/_guard_ast.py` (`rule0/_guard_ast.py`, `rule0/guard.py`, `spec/capabilities/CAP-002.md` — closes #44):**
+  - Extracted AST scanning helpers into `rule0/_guard_ast.py` (keeping `rule0/guard.py` well under `max_module_lines: 2200`), hashed `_guard_ast.py` into `_guard_cache_key()`, and bumped AST cache schema `version` to `2`.
+  - Made `handler_raises_or_exits()` control-flow-aware (conditional `if debug: raise` and nested-function raises no longer suppress `[BroadExcept]`).
+  - Tightened `handler_records_or_logs()` so generic `AugAssign` (`i += 1`) and unrelated `.append()`/`.add()` calls no longer suppress `[SilentSwallower]`.
+  - Widened `[SubprocessNoTimeout]` to inspect `subprocess.run`, `call`, `check_call`, and `check_output` (including module aliases and direct `from subprocess import ...` imports; excluding `Popen`).
+  - Fixed `--check-diff` `scan_dirs` untracked glob generation to handle single `.py` file entries.
+- **Adapter Boundary, Integrity-Checksum Wording, Spec Regex & Docs Hygiene (`rule0/bootstrap.py`, `rule0/worktree.py`, `rule0/split_audit.py`, `rule0/ledger.py`, `rule0/_spec_analysis.py`, `rule0/spec.py`, `standards/`, `spec/`, `docs/agents/DOMAIN_PROBES.md` — closes #45):**
+  - Fixed `rule0/bootstrap.py` so explicit `--repo-root` overrides stdin `workspacePaths`, and added `--format auto|plain|antigravity` for vendor-neutral JSON output without `injectSteps`.
+  - Clarified `worktree.load_protected_conversation_workspaces` docstring as an opt-in Antigravity conversation-DB reader.
+  - Replaced overstated `"tamper-evident"` wording for unkeyed SHA-256 checksums (`audit_sha256`, `content_sha256`) with accurate integrity-checksum wording across docstrings, `spec/`, and Probe 6 (preserving `content_sha256 mismatch` error substrings).
+  - Aligned `rule0/_spec_analysis.py` `_RULE0_OK_RE` with `guard.py` / `test_audit.py` (`#\s*rule0-ok\s*:\s*\S+`, `re.IGNORECASE`) and removed dead `_RULE0_OK_RE` / `_HASH_DIGITS_RE` constants from `rule0/spec.py`.
+  - Synced `standards/RULE0.md` (`subprocess_timeout` in `ratchet_caps`), `standards/SDID.md` (`hazards/` diff spec-touch layer), and `README.md` / `HARNESS_INTEGRATION.md` notes on Python-only built-in AST rules, single-bounce `Stop` hook semantics, `bootstrap.py --format plain`, and opt-in `worktree.harness_state_dir`.
+
+### Upgrade Notes
+- **Fixes `v0.16.0` regression:** Consumers using `rule0/train.py` with `.agents/rule0.json` should upgrade to `v0.16.1` so forwarded `--config` flags precede `queue.py` subcommands.
+- **Stricter AST checks (may surface real latent bugs):** `rule0/guard.py` now flags conditional/nested-function raises under `[BroadExcept]`, generic `i += 1` / unrelated `.append()` under `[SilentSwallower]`, and `subprocess.call` / `check_call` / `check_output` (plus aliases) under `[SubprocessNoTimeout]` when opted in. AST cache schema bumps to `2` automatically.
+- **Stricter `# rule0-ok:` in `spec.py`:** `audit_spec_graph_imports()` now requires a non-empty reason after `# rule0-ok:` (case-insensitive), matching `guard.py` and `test_audit.py`.
+- **`bootstrap.py --repo-root` precedence:** Explicit `--repo-root` now always overrides stdin `workspacePaths`; `--format` defaults to `"auto"` (preserving `injectSteps` + `summary` compatibility).
+
 ## 0.16.0 — Forge-Agnostic Train Refspec, Subprocess Timeouts, Module Line Budgets & Modularized `guard`/`spec`
 
 - **Configurable PR/MR Fetch Refspec (`rule0/train.py`, `rule0/config.py`, `spec/schemas/rule0_config.schema.json` — closes #37):**

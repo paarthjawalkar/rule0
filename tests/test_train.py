@@ -227,6 +227,63 @@ class TestTrainSweep(unittest.TestCase):
                     default_branch="trunk",
                 )
 
+    def test_emitted_queue_and_guard_argv_parse_against_real_cli_parsers(self) -> None:
+        from rule0.guard import build_parser as build_guard_parser
+        from rule0.queue import build_parser as build_queue_parser
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.write_text(json.dumps({"schema_version": "1.0"}), encoding="utf-8")
+            cfg = load_config(root, config_path=cfg_path, require_config=True)
+
+            captured_cmds: list[list[str]] = []
+
+            def runner(cmd, cwd, env):
+                captured_cmds.append(list(cmd))
+                if cmd[:2] == ["git", "status"]:
+                    return CommandResult(0, stdout="")
+                if cmd[:3] == ["git", "symbolic-ref", "--short"]:
+                    return CommandResult(0, stdout="origin/main\n")
+                if cmd[:3] == ["git", "rev-parse", "--verify"] and cmd[3] == "origin/integrate/train":
+                    return CommandResult(0, stdout="base111\n")
+                if cmd[:3] == ["git", "rev-list", "--count"]:
+                    return CommandResult(0, stdout="0\n")
+                if cmd[:2] == ["git", "show-ref"]:
+                    return CommandResult(1)
+                if cmd[:2] == ["git", "log"]:
+                    return CommandResult(0, stdout="")
+                if cmd[:2] == ["git", "rev-parse"] and cmd[2] == "HEAD":
+                    return CommandResult(0, stdout="merged222\n")
+                if any("queue.py" in str(x) for x in cmd) and "mark-integrated" in cmd:
+                    return CommandResult(0, stdout=json.dumps({"issues": [{"number": 9}], "newly_unblocked_on_train": []}))
+                return CommandResult(0, stdout="ok")
+
+            res = run_sweep(
+                prs=[12],
+                base="integrate/train",
+                mark_integrated=["9"],
+                push=True,
+                repo_dir=root,
+                config=cfg,
+                runner=runner,
+            )
+            self.assertEqual(res["status"], "swept")
+
+            q_parser = build_queue_parser()
+            g_parser = build_guard_parser()
+            queue_cmds = [c for c in captured_cmds if len(c) >= 2 and Path(str(c[1])).name == "queue.py"]
+            guard_cmds = [c for c in captured_cmds if len(c) >= 2 and Path(str(c[1])).name == "guard.py"]
+            self.assertEqual(len(queue_cmds), 2, queue_cmds)
+            self.assertTrue(guard_cmds, captured_cmds)
+
+            for qcmd in queue_cmds:
+                parsed = q_parser.parse_args(qcmd[2:])
+                self.assertEqual(parsed.config, str(cfg_path.resolve()))
+            for gcmd in guard_cmds:
+                g_parser.parse_args(gcmd[2:])
+
 
 if __name__ == "__main__":
     unittest.main()

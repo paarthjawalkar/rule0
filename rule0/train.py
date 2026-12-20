@@ -24,7 +24,10 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
@@ -306,9 +309,10 @@ def _retarget_and_merge_pr(
     config_path: Optional[Path] = None,
 ) -> str:
     if queue_script is not None and queue_script.is_file():
-        retarget_cmd = [python_exe, str(queue_script), "retarget-pr", str(pr), "--base", base]
+        retarget_cmd = [python_exe, str(queue_script)]
         if config_path is not None:
             retarget_cmd.extend(["--config", str(config_path)])
+        retarget_cmd.extend(["retarget-pr", str(pr), "--base", base])
         _run_checked(
             runner,
             retarget_cmd,
@@ -548,23 +552,24 @@ def run_sweep(
     marked_issues: List[str] = []
     if clean_issues:
         eff_q = _resolve_helper_script(resolved_repo, cfg.train.queue_script, "queue.py")
-        cmd = [
-            py,
-            str(eff_q),
-            "mark-integrated",
-            *[str(i) for i in clean_issues],
-            "--branch",
-            clean_base,
-            "--commit",
-            train_sha,
-            "--verify-on-branch",
-        ]
+        cmd = [py, str(eff_q)]
+        if cfg.config_path is not None:
+            cmd.extend(["--config", str(cfg.config_path)])
+        cmd.extend(
+            [
+                "mark-integrated",
+                *[str(i) for i in clean_issues],
+                "--branch",
+                clean_base,
+                "--commit",
+                train_sha,
+                "--verify-on-branch",
+            ]
+        )
         if len(merged_prs) == 1:
             cmd.extend(["--pr", str(merged_prs[0])])
         else:
             cmd.extend(["--summary", "Swept PRs: " + ", ".join(f"#{p}" for p in merged_prs)])
-        if cfg.config_path is not None:
-            cmd.extend(["--config", str(cfg.config_path)])
         res = _run_checked(runner, cmd, resolved_repo, details={"stage": "mark-integrated"})
         payload = json.loads(res.stdout or "{}")
         unlocked_issues = [x for x in (payload.get("newly_unblocked_on_train") or []) if isinstance(x, dict)]

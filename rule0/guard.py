@@ -29,10 +29,14 @@ import zipfile
 sys.dont_write_bytecode = True
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from rule0._guard_ast import RULE0_OK_RE, scan_python_file
 from rule0._guard_hooks import (
     check_pr_integration_command_guard,
     classify_release_cmd,
@@ -45,8 +49,6 @@ from rule0.config import (
     load_config,
 )
 
-_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
-_ABS_PATH_RE = re.compile(r"(?i)(?:(?<![A-Za-z0-9_])[A-Z]:\\|/Users/|/home/)")  # rule0-ok: rule0 absolute-path detector regex
 _FILE_MUTATING_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "write_file",
@@ -67,7 +69,6 @@ _WORKAROUND_AUTH_RE = re.compile(
     r"\b(?:do the workaround|use the hack|approved workaround)\b",
     re.IGNORECASE,
 )
-_VOCAB_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 '&-]{1,40}$")
 
 
 def _resolve_git_dir(repo_root: Path) -> Optional[Path]:
@@ -124,312 +125,6 @@ def iter_agents_md_files(repo_root: Path, skip_dirs: Set[str]) -> List[Path]:
             if fname == "AGENTS.md":
                 out.append(cur_dir / fname)
     return sorted(out)
-
-
-def _has_rule0_ok(lines: Sequence[str], lineno: int, extra_linenos: Sequence[int] = ()) -> bool:
-    check_nums: Set[int] = {lineno, lineno - 1}
-    check_nums.update(extra_linenos)
-    for ln in check_nums:
-        if 1 <= ln <= len(lines) and _RULE0_OK_RE.search(lines[ln - 1]):
-            return True
-    return False
-
-
-def _except_type_names(handler: ast.ExceptHandler) -> Set[str]:
-    names: Set[str] = set()
-    if handler.type is None:
-        return names
-
-    def _collect(expr: ast.AST) -> None:
-        if isinstance(expr, ast.Name):
-            names.add(expr.id)
-        elif isinstance(expr, ast.Attribute):
-            parts: List[str] = [expr.attr]
-            cur = expr.value
-            while isinstance(cur, ast.Attribute):
-                parts.append(cur.attr)
-                cur = cur.value
-            if isinstance(cur, ast.Name):
-                parts.append(cur.id)
-            names.add(".".join(reversed(parts)))
-        elif isinstance(expr, ast.Tuple):
-            for elt in expr.elts:
-                _collect(elt)
-
-    _collect(handler.type)
-    return names
-
-
-def _is_broad_exception_handler(handler: ast.ExceptHandler) -> bool:
-    if handler.type is None:
-        return True
-    names = _except_type_names(handler)
-    return bool(names & {"Exception", "BaseException"})
-
-
-def _handler_raises_or_exits(handler: ast.ExceptHandler) -> bool:
-    for node in ast.walk(ast.Module(body=handler.body, type_ignores=[])):
-        if isinstance(node, ast.Raise):
-            return True
-        if isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Attribute) and fn.attr in {"exit", "_exit", "abort"}:
-                return True
-            if isinstance(fn, ast.Name) and fn.id in {"exit", "SystemExit"}:
-                return True
-    return False
-
-
-def _handler_records_or_logs(handler: ast.ExceptHandler) -> bool:
-    for node in ast.walk(ast.Module(body=handler.body, type_ignores=[])):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Attribute) and fn.attr in {
-                "warning",
-                "warn",
-                "error",
-                "exception",
-                "critical",
-                "debug",
-                "info",
-                "write",
-                "append",
-                "add",
-                "send_error",
-                "send_response",
-                "send_json",
-                "_send_json",
-            }:
-                return True
-            if isinstance(fn, ast.Name) and fn.id in {"print", "warn"}:
-                return True
-        if isinstance(node, ast.AugAssign):
-            return True
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                txt = ast.unparse(tgt) if hasattr(ast, "unparse") else ""
-                if any(k in txt.lower() for k in ("err", "warn", "fail", "bad", "drop", "status", "ok")):
-                    return True
-    return False
-
-
-def _body_preview(handler: ast.ExceptHandler, lines: Sequence[str]) -> str:
-    if not handler.body:
-        return ""
-    ln = getattr(handler.body[0], "lineno", handler.lineno)
-    if 1 <= ln <= len(lines):
-        return lines[ln - 1].strip()[:120]
-    return ""
-
-
-def _handler_label(handler: ast.ExceptHandler) -> str:
-    if handler.type is None:
-        return "except:"
-    names = sorted(_except_type_names(handler))
-    return f"except ({', '.join(names)}):" if len(names) > 1 else f"except {names[0]}:"
-
-
-def _extract_vocab_strings(expr: ast.AST) -> List[str]:
-    if not isinstance(expr, (ast.Set, ast.List, ast.Tuple, ast.Dict)):
-        if (
-            isinstance(expr, ast.Call)
-            and isinstance(expr.func, ast.Name)
-            and expr.func.id in {"frozenset", "set", "tuple", "list"}
-            and len(expr.args) == 1
-        ):
-            return _extract_vocab_strings(expr.args[0])
-        return []
-    elts = list(expr.keys) if isinstance(expr, ast.Dict) else list(expr.elts)
-    words: List[str] = []
-    for elt in elts:
-        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-            val = elt.value.strip()
-            if _VOCAB_WORD_RE.match(val):
-                words.append(val)
-    return words
-
-
-def scan_python_file(
-    py_path: Path,
-    rel_posix: str,
-    *,
-    in_strict_src: bool,
-    cfg: ProjectConfig,
-    source_override: Optional[str] = None,
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Scan a single Python source file for Rule 0 AST findings."""
-    text = (
-        source_override
-        if source_override is not None
-        else py_path.read_text(encoding="utf-8-sig", errors="replace")
-    )
-    lines = text.splitlines()
-    tree = ast.parse(text, filename=rel_posix)
-
-    r0 = cfg.rule0
-    auto_params = set(r0.auto_param_names)
-    data_excs = set(r0.data_corruption_exceptions)
-    broad: List[Dict[str, Any]] = []
-    data_swallow: List[Dict[str, Any]] = []
-    auto_defaults: List[Dict[str, Any]] = []
-    priv_imports: List[Dict[str, Any]] = []
-    hardcoded_paths: List[Dict[str, Any]] = []
-    runtime_airgap: List[Dict[str, Any]] = []
-    inline_vocabs: List[Dict[str, Any]] = []
-    subprocess_timeouts: List[Dict[str, Any]] = []
-
-    parent_map: Dict[ast.AST, ast.AST] = {}
-    for pnode in ast.walk(tree):
-        for child in ast.iter_child_nodes(pnode):
-            parent_map[child] = pnode
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler):
-            extra_lns = [getattr(stmt, "lineno", node.lineno) for stmt in node.body[:2]]
-            if _has_rule0_ok(lines, node.lineno, extra_lns):
-                continue
-            raises_or_exits = _handler_raises_or_exits(node)
-            if _is_broad_exception_handler(node) and not raises_or_exits:
-                broad.append(
-                    {
-                        "file": rel_posix,
-                        "line": node.lineno,
-                        "handler": _handler_label(node),
-                        "body_preview": _body_preview(node, lines),
-                    }
-                )
-            exc_names = _except_type_names(node)
-            if (exc_names & data_excs) and not raises_or_exits and not _handler_records_or_logs(node):
-                data_swallow.append(
-                    {
-                        "file": rel_posix,
-                        "line": node.lineno,
-                        "handler": _handler_label(node),
-                        "body_preview": _body_preview(node, lines),
-                    }
-                )
-
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            pos_args = list(node.args.posonlyargs) + list(node.args.args)
-            pos_defaults = list(node.args.defaults)
-            offset = len(pos_args) - len(pos_defaults)
-            for idx, default_expr in enumerate(pos_defaults):
-                arg = pos_args[offset + idx]
-                if (
-                    arg.arg in auto_params
-                    and isinstance(default_expr, ast.Constant)
-                    and isinstance(default_expr.value, str)
-                    and default_expr.value.strip().lower() == "auto"
-                    and not _has_rule0_ok(lines, getattr(default_expr, "lineno", node.lineno), (node.lineno,))
-                ):
-                    auto_defaults.append(
-                        {
-                            "file": rel_posix,
-                            "line": getattr(default_expr, "lineno", node.lineno),
-                            "func": node.name,
-                            "param": arg.arg,
-                        }
-                    )
-            for kwarg, default_expr in zip(node.args.kwonlyargs, node.args.kw_defaults):
-                if (
-                    default_expr is not None
-                    and kwarg.arg in auto_params
-                    and isinstance(default_expr, ast.Constant)
-                    and isinstance(default_expr.value, str)
-                    and default_expr.value.strip().lower() == "auto"
-                    and not _has_rule0_ok(lines, getattr(default_expr, "lineno", node.lineno), (node.lineno,))
-                ):
-                    auto_defaults.append(
-                        {
-                            "file": rel_posix,
-                            "line": getattr(default_expr, "lineno", node.lineno),
-                            "func": node.name,
-                            "param": kwarg.arg,
-                        }
-                    )
-
-        elif isinstance(node, ast.Import):
-            if in_strict_src and not _has_rule0_ok(lines, node.lineno):
-                for alias in node.names:
-                    if alias.name == "rule0" or alias.name.startswith("rule0."):
-                        runtime_airgap.append({"file": rel_posix, "line": node.lineno, "stmt": f"import {alias.name}"})
-
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            lvl = int(getattr(node, "level", 0) or 0)
-            disp_mod = ("." * lvl + mod) if lvl > 0 else mod
-            if in_strict_src and lvl == 0 and (mod == "rule0" or mod.startswith("rule0.")) and not _has_rule0_ok(lines, node.lineno):
-                runtime_airgap.append({"file": rel_posix, "line": node.lineno, "stmt": f"from {mod} import ..."})
-            if disp_mod and not _has_rule0_ok(lines, node.lineno):
-                for alias in node.names:
-                    sym = alias.name
-                    if sym.startswith("_") and not (sym.startswith("__") and sym.endswith("__")):
-                        priv_imports.append(
-                            {
-                                "file": rel_posix,
-                                "line": node.lineno,
-                                "module": disp_mod,
-                                "symbol": sym,
-                            }
-                        )
-
-        elif in_strict_src and isinstance(node, ast.Constant) and isinstance(node.value, str):
-            parent = parent_map.get(node)
-            if isinstance(parent, ast.Expr):
-                continue
-            if _ABS_PATH_RE.search(node.value) and not _has_rule0_ok(lines, node.lineno):
-                hardcoded_paths.append(
-                    {
-                        "file": rel_posix,
-                        "line": node.lineno,
-                        "literal": node.value[:80],
-                    }
-                )
-
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            val_expr = node.value
-            if val_expr is not None and not _has_rule0_ok(lines, node.lineno):
-                words = _extract_vocab_strings(val_expr)
-                if len(words) >= r0.inline_vocab_min_items:
-                    target_name = "<expr>"
-                    if isinstance(node, ast.Assign) and node.targets and isinstance(node.targets[0], ast.Name):
-                        target_name = node.targets[0].id
-                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                        target_name = node.target.id
-                    inline_vocabs.append(
-                        {
-                            "file": rel_posix,
-                            "line": node.lineno,
-                            "target": target_name,
-                            "count": len(words),
-                        }
-                    )
-
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "run"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "subprocess"
-        ):
-            has_kwargs_unpack = any(k.arg is None for k in node.keywords)
-            timeout_kw = next((k for k in node.keywords if k.arg == "timeout"), None)
-            missing_timeout = timeout_kw is None or (
-                isinstance(timeout_kw.value, ast.Constant) and timeout_kw.value.value is None
-            )
-            if not has_kwargs_unpack and missing_timeout and not _has_rule0_ok(lines, node.lineno):
-                subprocess_timeouts.append({"file": rel_posix, "line": node.lineno})
-
-    return {
-        "broad": broad,
-        "data_swallow": data_swallow,
-        "auto_defaults": auto_defaults,
-        "priv_imports": priv_imports,
-        "hardcoded_paths": hardcoded_paths,
-        "runtime_airgap": runtime_airgap,
-        "inline_vocabs": inline_vocabs,
-        "subprocess_timeouts": subprocess_timeouts,
-    }
 
 
 def _normalize_bundle_member(raw: str) -> str:
@@ -519,9 +214,15 @@ def _check_dockerignore_airgap(
     return violations
 
 
+_AST_CACHE_VERSION = 2
+
+
 def _guard_cache_key(cfg: ProjectConfig) -> str:
     h = hashlib.sha256()
     h.update(Path(__file__).read_bytes())
+    ast_mod_path = Path(__file__).with_name("_guard_ast.py")
+    if ast_mod_path.is_file():
+        h.update(ast_mod_path.read_bytes())
     cfg_mod_path = Path(__file__).with_name("config.py")
     if cfg_mod_path.is_file():
         h.update(cfg_mod_path.read_bytes())
@@ -564,6 +265,7 @@ def _load_ast_cache(cache_path: Optional[Path], cache_key: str) -> Tuple[Dict[st
         doc = json.loads(cache_path.read_text(encoding="utf-8"))
         if (
             isinstance(doc, dict)
+            and doc.get("version") == _AST_CACHE_VERSION
             and doc.get("cache_key") == cache_key
             and doc.get("python_version") == list(sys.version_info[:2])
             and isinstance(doc.get("files"), dict)
@@ -581,7 +283,7 @@ def _save_ast_cache(cache_path: Optional[Path], cache_key: str, files_map: Dict[
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
         payload = {
-            "version": 1,
+            "version": _AST_CACHE_VERSION,
             "python_version": list(sys.version_info[:2]),
             "cache_key": cache_key,
             "files": files_map,
@@ -737,7 +439,7 @@ def _collect_ast_category_findings(
                 by_category["subprocess_timeout"].append(
                     (
                         rel,
-                        f"[SubprocessNoTimeout] {item['file']}:{item['line']} `subprocess.run()` must specify an explicit finite `timeout=`",
+                        f"[SubprocessNoTimeout] {item['file']}:{item['line']} `{item.get('call', 'subprocess.run')}()` must specify an explicit finite `timeout=`",
                     )
                 )
 
@@ -1096,7 +798,7 @@ def audit_repo_rule0_invariants(
             if not fp.is_file() or not _is_under_any_dir(fp, root, r0.strict_src_dirs):
                 continue
             mod_lines = fp.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-            if len(mod_lines) > r0.max_module_lines and not any(_RULE0_OK_RE.search(ln) for ln in mod_lines[:5]):
+            if len(mod_lines) > r0.max_module_lines and not any(RULE0_OK_RE.search(ln) for ln in mod_lines[:5]):
                 violations.append(
                     f"[ModuleLineBudget] {rel} has {len(mod_lines)} lines (> max_module_lines={r0.max_module_lines})"
                 )
@@ -1572,9 +1274,14 @@ def audit_diff_rule0_invariants(
     else:
         eff_base = _resolve_diff_base_ref(root, base_ref=base_ref, default_branch=cfg.worktree.default_branch)
         added_map = _collect_diff_added_python_lines(root, base_ref=base_ref, resolved_base=eff_base)
-        untracked_globs = [f"{d.rstrip('/')}/*.py" for d in r0.scan_dirs] + [
-            f"{d.rstrip('/')}/**/*.py" for d in r0.scan_dirs
-        ]
+        untracked_globs: List[str] = []
+        for d in r0.scan_dirs:
+            norm = d.rstrip("/")
+            if norm.endswith(".py") or (root / norm).is_file():
+                untracked_globs.append(norm)
+            else:
+                untracked_globs.append(f"{norm}/*.py")
+                untracked_globs.append(f"{norm}/**/*.py")
         st = subprocess.run(
             ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", *untracked_globs],
             capture_output=True,
@@ -1664,7 +1371,7 @@ def audit_diff_rule0_invariants(
             for item in res.get("subprocess_timeouts", ()):
                 if _is_touched(int(item["line"])):
                     violations.append(
-                        f"[Diff SubprocessNoTimeout] {rel}:{item['line']} `subprocess.run()` must specify an explicit finite `timeout=`"
+                        f"[Diff SubprocessNoTimeout] {rel}:{item['line']} `{item.get('call', 'subprocess.run')}()` must specify an explicit finite `timeout=`"
                     )
 
     if cfg.spec.require_spec_touch_on_new_module:
@@ -1990,16 +1697,7 @@ def handle_hook_payload(
     return {}
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    if argv is None and sys.version_info < (3, 12):
-        hook_py = Path(__file__).resolve().with_name("hook_python.py")
-        spec = importlib.util.spec_from_file_location("rule0_hook_python", hook_py)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load {hook_py}")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.ensure_hook_python_312(__file__)
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="rule0 AST/Diff Guard & Lifecycle Hook")
     parser.add_argument("--check", action="store_true", help="Run structural Rule 0 checks (non-zero on violations)")
     parser.add_argument("--check-diff", action="store_true", help="Run diff-level Rule 0 AST guard")
@@ -2021,6 +1719,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--repo-root", type=str, default=None, help="Target repository root")
     parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json")
     parser.add_argument("--artifact-dir", type=str, default=None, help="Artifact directory for stamp files")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    if argv is None and sys.version_info < (3, 12):
+        hook_py = Path(__file__).resolve().with_name("hook_python.py")
+        spec = importlib.util.spec_from_file_location("rule0_hook_python", hook_py)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load {hook_py}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.ensure_hook_python_312(__file__)
+
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     cli_mode = any(
