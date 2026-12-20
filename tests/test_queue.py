@@ -1084,6 +1084,95 @@ class TestReferenceTrackerTemplates(unittest.TestCase):
         with patch.object(ctypes, "windll", fake_windll, create=True):
             self.assertEqual(_probe_windows_free_ram_gb(), 8.0)
 
+    def test_invariant_newly_unblocked_on_train_always_claimable(self) -> None:
+        from rule0.queue import _compute_newly_unblocked_on_train, _open_blockers, claim_issue, list_queue
+
+        scenarios = [
+            (
+                "single_blocker_integrated",
+                [
+                    {"id": 10, "number": 10, "state": "open", "title": "B1", "labels": ["integrated:train"], "blocked_by": []},
+                    {"id": 11, "number": 11, "state": "open", "title": "T1", "labels": ["greenlit:cloud"], "blocked_by": ["10"]},
+                ],
+                {"10"},
+                {11},
+            ),
+            (
+                "two_blockers_both_integrated",
+                [
+                    {"id": 10, "number": 10, "state": "open", "title": "B1", "labels": ["integrated:train"], "blocked_by": []},
+                    {"id": 11, "number": 11, "state": "open", "title": "B2", "labels": ["integrated:train"], "blocked_by": []},
+                    {"id": 12, "number": 12, "state": "open", "title": "T2", "labels": ["greenlit:cloud"], "blocked_by": ["10", "11"]},
+                ],
+                {"10"},
+                {12},
+            ),
+            (
+                "two_blockers_one_still_open",
+                [
+                    {"id": 10, "number": 10, "state": "open", "title": "B1", "labels": ["integrated:train"], "blocked_by": []},
+                    {"id": 11, "number": 11, "state": "open", "title": "B2", "labels": ["in-progress:cloud"], "blocked_by": []},
+                    {"id": 12, "number": 12, "state": "open", "title": "T3", "labels": ["greenlit:cloud"], "blocked_by": ["10", "11"]},
+                ],
+                {"10"},
+                set(),
+            ),
+            (
+                "closed_plus_integrated",
+                [
+                    {"id": 10, "number": 10, "state": "open", "title": "B1", "labels": ["integrated:train"], "blocked_by": []},
+                    {"id": 12, "number": 12, "state": "open", "title": "T4", "labels": ["greenlit:cloud"], "blocked_by": ["9", "10"]},
+                ],
+                {"10"},
+                {12},
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(Path(td))
+            for name, open_issues, newly_int, expected_unlocked in scenarios:
+                class _Tracker:
+                    backend_name = "fake"
+                    supports_prs = False
+
+                    def __init__(self, items):
+                        self._items = items
+
+                    def list_open_issues(self):
+                        return self._items
+
+                    def get_issue(self, issue_id: str):
+                        return next(it for it in self._items if str(it["number"]) == str(issue_id))
+
+                    def update_issue(self, issue_id: str, *, labels=None, state=None):
+                        return {}
+
+                    def add_comment(self, issue_id: str, body: str):
+                        pass
+
+                tr = _Tracker(open_issues)
+                unlocked = _compute_newly_unblocked_on_train(tr, newly_int)
+                unlocked_nums = {u["number"] for u in unlocked}
+                self.assertEqual(unlocked_nums, expected_unlocked, name)
+
+                q = list_queue("o/r", cfg, "tok", tracker=tr)
+                claimable_nums = {e["number"] for e in q["claimable_now"]}
+
+                for u_num in unlocked_nums:
+                    issue = tr.get_issue(str(u_num))
+                    self.assertEqual(_open_blockers(issue, open_issues), [], f"{name}: #{u_num}")
+                    self.assertIn(u_num, claimable_nums, f"{name}: #{u_num}")
+                    claimed = claim_issue("o/r", cfg, "tok", issue_number=u_num, branch=f"feat/{u_num}", env="cloud", tracker=tr)
+                    self.assertEqual(claimed["number"], u_num, name)
+
+                for it in open_issues:
+                    if it["number"] in expected_unlocked or not it["blocked_by"]:
+                        continue
+                    self.assertTrue(_open_blockers(it, open_issues), f"{name}: #{it['number']} should remain blocked")
+                    self.assertNotIn(it["number"], claimable_nums, f"{name}: #{it['number']}")
+                    with self.assertRaises(WorkQueueError, msg=f"{name}: #{it['number']}"):
+                        claim_issue("o/r", cfg, "tok", issue_number=it["number"], branch=f"feat/{it['number']}", env="cloud", tracker=tr)
+
 
 if __name__ == "__main__":
     unittest.main()
