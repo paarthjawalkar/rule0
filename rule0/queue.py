@@ -402,18 +402,30 @@ def _normalize_id_arg(raw: int | str) -> int | str:
     return int(clean) if clean.isdigit() else clean
 
 
-def _open_blockers(issue: Mapping[str, Any], open_issues: Sequence[Mapping[str, Any]]) -> List[str]:
+def _open_blockers(
+    issue: Mapping[str, Any],
+    open_issues: Sequence[Mapping[str, Any]],
+    *,
+    treat_integrated_as_resolved: bool = True,
+) -> List[str]:
     raw_blockers = issue.get("blocked_by") or ()
     if not raw_blockers:
         return []
-    open_ids = {_issue_id_str(it) for it in open_issues}
+    open_by_id: Dict[str, Mapping[str, Any]] = {}
+    for it in open_issues:
+        iid = _issue_id_str(it)
+        if iid:
+            open_by_id[iid] = it
     hits: List[str] = []
     seen: Set[str] = set()
     for raw in raw_blockers:
         blk = str(raw).strip()
-        if blk and blk in open_ids and blk not in seen:
-            seen.add(blk)
-            hits.append(blk)
+        if not blk or blk in seen or blk not in open_by_id:
+            continue
+        if treat_integrated_as_resolved and INTEGRATED_TRAIN_LABEL in set(_extract_label_names(open_by_id[blk])):
+            continue
+        seen.add(blk)
+        hits.append(blk)
     return sorted(hits)
 
 
@@ -1344,12 +1356,40 @@ def promote_pr(
     return eff_tracker.promote_pr(pr_number=pr_number, validation_summary=validation_summary)
 
 
+def _probe_windows_free_ram_gb() -> Optional[float]:
+    import ctypes
+
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    status = _MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is None:
+        return None
+    if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return round(float(status.ullAvailPhys) / (1024**3), 2)
+
+
 def probe_host_resources() -> Dict[str, Any]:
     """Fail-closed cross-platform host CPU/RAM/GPU telemetry probe for worker autoscaling."""
     cpu_count = os.cpu_count()
     free_ram_gb: Optional[float] = None
     try:
-        if hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
+        if os.name == "nt":
+            free_ram_gb = _probe_windows_free_ram_gb()
+        elif hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
             free_ram_gb = round((os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) / (1024**3), 2)
         elif platform.system() == "Darwin":
             vm = subprocess.run(["vm_stat"], capture_output=True, text=True, check=False, timeout=5)

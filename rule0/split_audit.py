@@ -253,17 +253,43 @@ def audit_splits(
     group_overlap = sorted(train_groups & eval_groups)
     perceptual_hits: List[Dict[str, Any]] = []
     if train_ph and eval_ph:
-        for t_label, t_hex in train_ph:
-            for e_label, e_hex in eval_ph:
-                try:
-                    dist = hamming_distance_hex(t_hex, e_hex)
-                except ValueError as exc:
-                    issues.append(f"Invalid perceptual hash pair ({t_label}, {e_label}): {exc}")
+        def _parse_ph_list(items: Sequence[Tuple[str, str]], split_name: str) -> List[Tuple[str, int, int]]:
+            parsed: List[Tuple[str, int, int]] = []
+            for label, raw_hex in items:
+                clean = raw_hex.strip().lower().removeprefix("0x")
+                if not clean or not _STRICT_HEX_RE.match(clean):
+                    issues.append(f"Invalid perceptual hash in {split_name} ({label}): {raw_hex!r}")
                     continue
-                if dist <= perceptual_max_hamming:
-                    perceptual_hits.append(
-                        {"train": t_label, "eval": e_label, "distance": dist}
-                    )
+                parsed.append((label, int(clean, 16), len(clean) * 4))
+            return parsed
+
+        train_parsed = _parse_ph_list(train_ph, "train")
+        eval_parsed = _parse_ph_list(eval_ph, "eval")
+        if perceptual_max_hamming == 0:
+            train_index: Dict[Tuple[int, int], List[str]] = {}
+            for t_label, t_val, t_bits in train_parsed:
+                train_index.setdefault((t_bits, t_val), []).append(t_label)
+            for e_label, e_val, e_bits in eval_parsed:
+                for t_label in train_index.get((e_bits, e_val), ()):
+                    perceptual_hits.append({"train": t_label, "eval": e_label, "distance": 0})
+        else:
+            seen_len_mismatch: Set[Tuple[str, str]] = set()
+            for t_label, t_val, t_bits in train_parsed:
+                for e_label, e_val, e_bits in eval_parsed:
+                    if t_bits != e_bits:
+                        pair = (t_label, e_label)
+                        if pair not in seen_len_mismatch:
+                            seen_len_mismatch.add(pair)
+                            issues.append(
+                                f"Invalid perceptual hash pair ({t_label}, {e_label}): "
+                                f"bit-length mismatch ({t_bits} vs {e_bits})"
+                            )
+                        continue
+                    dist = (t_val ^ e_val).bit_count()
+                    if dist <= perceptual_max_hamming:
+                        perceptual_hits.append(
+                            {"train": t_label, "eval": e_label, "distance": dist}
+                        )
 
     if content_overlap:
         issues.append(f"Detected {len(content_overlap)} exact {alg} content-hash overlap(s) across train/eval")

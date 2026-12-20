@@ -339,6 +339,32 @@ class TestSplitAudit(unittest.TestCase):
             self.assertEqual(rc_tamp, 1)
             self.assertIn("content_sha256", out_buf.getvalue())
 
+    def test_perceptual_hash_exact_dict_lookup_hamming_and_single_invalid_error(self) -> None:
+        train = [
+            {"id": "t1", "group": "g1", "content_hash": "a" * 64, "perceptual_hash": "0000000000000000"},
+            {"id": "t2", "group": "g2", "content_hash": "b" * 64, "perceptual_hash": "zzzz"},
+        ]
+        eval_exact = [
+            {"id": "e1", "group": "g3", "content_hash": "c" * 64, "perceptual_hash": "0000000000000000"},
+            {"id": "e2", "group": "g4", "content_hash": "d" * 64, "perceptual_hash": "0000000000000003"},
+        ]
+        res0 = audit_splits(
+            train,
+            eval_exact,
+            perceptual_max_hamming=0,
+        )
+        self.assertFalse(res0["zero_leakage_verified"])
+        self.assertEqual(res0["perceptual_overlaps"], 1)
+        invalid_msgs = [m for m in res0["issues"] if "invalid perceptual hex hash" in m.lower()]
+        self.assertEqual(len(invalid_msgs), 1, res0["issues"])
+
+        res2 = audit_splits(
+            train[:1],
+            eval_exact,
+            perceptual_max_hamming=2,
+        )
+        self.assertEqual(res2["perceptual_overlaps"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

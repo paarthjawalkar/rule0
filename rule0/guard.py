@@ -39,6 +39,7 @@ if __package__ in (None, ""):
 from rule0._guard_ast import RULE0_OK_RE, scan_python_file
 from rule0._guard_hooks import (
     check_pr_integration_command_guard,
+    classify_diff_guard_mode,
     classify_release_cmd,
 )
 from rule0.config import (
@@ -61,10 +62,6 @@ _FILE_MUTATING_TOOL_NAMES: frozenset[str] = frozenset(
 _SHELL_TOOL_NAMES: frozenset[str] = frozenset({"run_command", "bash", "shell"})
 _MUTATING_TOOL_NAMES: frozenset[str] = _FILE_MUTATING_TOOL_NAMES | _SHELL_TOOL_NAMES
 
-_DEFAULT_DIFF_GUARD_CMD_RE = re.compile(
-    r"\bgit\s+(?:commit|push|merge)\b|\bgh\s+pr\s+(?:merge|create)\b",
-    re.IGNORECASE,
-)
 _WORKAROUND_AUTH_RE = re.compile(
     r"\b(?:do the workaround|use the hack|approved workaround)\b",
     re.IGNORECASE,
@@ -214,7 +211,7 @@ def _check_dockerignore_airgap(
     return violations
 
 
-_AST_CACHE_VERSION = 2
+_AST_CACHE_VERSION = 3
 
 
 def _guard_cache_key(cfg: ProjectConfig) -> str:
@@ -845,7 +842,8 @@ def audit_repo_rule0_invariants(
                             legacy_run_ids=cfg.ledger.split_audit_legacy_run_ids,
                         )
                     )
-                violations.extend(audit_ledger_prf1(lp))
+                if cfg.ledger.check_prf1_consistency:
+                    violations.extend(audit_ledger_prf1(lp))
             except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                 violations.append(
                     f"[LedgerAuditFailClosed] Failed auditing ledger {lp.relative_to(root).as_posix()}: {exc}"
@@ -987,13 +985,13 @@ def _collect_diff_added_python_lines(
     staged: bool = False,
 ) -> Dict[str, Set[int]]:
     if staged:
-        diff_cmd = ["git", "-C", str(root), "diff", "--cached", "--unified=0", "--", "*.py"]
+        diff_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--cached", "--unified=0", "--", "*.py"]
         diff_label = "staged index"
     else:
         eff_base = resolved_base if resolved_base is not None else _resolve_diff_base_ref(root, base_ref=base_ref)
         if eff_base is None:
             return {}
-        diff_cmd = ["git", "-C", str(root), "diff", "--unified=0", eff_base, "--", "*.py"]
+        diff_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--unified=0", eff_base, "--", "*.py"]
         diff_label = eff_base
     proc = subprocess.run(
         diff_cmd,
@@ -1035,14 +1033,14 @@ def compute_code_diff_sha256(root: Path, *, config: Optional[ProjectConfig] = No
         return ""
     try:
         st = subprocess.run(
-            ["git", "-C", str(resolved), "status", "--porcelain", "--", *existing_watches],
+            ["git", "-C", str(resolved), "-c", "core.quotepath=false", "status", "--porcelain", "--", *existing_watches],
             capture_output=True,
             text=True,
             check=True,
             timeout=15.0,
         )
         df = subprocess.run(
-            ["git", "-C", str(resolved), "diff", "HEAD", "--", *existing_watches],
+            ["git", "-C", str(resolved), "-c", "core.quotepath=false", "diff", "HEAD", "--", *existing_watches],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1283,7 +1281,7 @@ def audit_diff_rule0_invariants(
                 untracked_globs.append(f"{norm}/*.py")
                 untracked_globs.append(f"{norm}/**/*.py")
         st = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", *untracked_globs],
+            ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "--", *untracked_globs],
             capture_output=True,
             text=True,
             check=False,
@@ -1622,9 +1620,12 @@ def handle_hook_payload(
                     "reason": "[Rule 0 AST Gate] Fix structural Rule 0 violations before commit/push/merge:\n- "
                     + "\n- ".join(violations[:10]),
                 }
-            if _DEFAULT_DIFF_GUARD_CMD_RE.search(cmd_line):
+            diff_mode = classify_diff_guard_mode(cmd_line, cmd_worktree)
+            if diff_mode is not None:
                 try:
-                    diff_violations = audit_diff_rule0_invariants(audit_root, config=audit_cfg)
+                    diff_violations = audit_diff_rule0_invariants(
+                        audit_root, config=audit_cfg, staged=(diff_mode == "staged")
+                    )
                 except RuntimeError as exc:
                     return {"decision": "deny", "reason": f"[Rule 0 Diff Fail-Closed] {exc}"}
                 if diff_violations:
@@ -1690,7 +1691,9 @@ def handle_hook_payload(
             "reason": (
                 "[Rule 0 Cold Diff Audit] Watched files changed during this turn. Run the `rule0-diff-audit` "
                 "cold-context diff review against `standards/RULE0.md`, execute `FIX_NOW` findings cleanly, "
-                "log `LOG_ISSUE` tickets for out-of-scope harms, and re-stamp with `--stamp-diff`."
+                "and log `LOG_ISSUE` tickets for out-of-scope harms. (Single-bounce nudge: the current diff "
+                "SHA has been recorded for this turn; further edits will re-trigger this prompt, and Git "
+                "hooks / CI enforce the final gate.)"
             ),
         }
 

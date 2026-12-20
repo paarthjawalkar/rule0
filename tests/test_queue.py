@@ -1037,6 +1037,53 @@ class TestReferenceTrackerTemplates(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn("Resolved on `master` (`abcdef1234`) via PR #7", comments[0][1])
 
+    def test_open_blockers_and_claim_treat_integrated_train_as_satisfied(self) -> None:
+        from rule0.queue import _open_blockers, claim_issue
+
+        blocker_train = {"id": 1, "number": 1, "state": "open", "title": "B1", "labels": ["integrated:train"], "blocked_by": []}
+        blocker_open = {"id": 2, "number": 2, "state": "open", "title": "B2", "labels": ["in-progress:cloud"], "blocked_by": []}
+        target_unlocked = {"id": 3, "number": 3, "state": "open", "title": "T1", "labels": ["greenlit:cloud"], "blocked_by": ["1"]}
+        target_blocked = {"id": 4, "number": 4, "state": "open", "title": "T2", "labels": ["greenlit:cloud"], "blocked_by": ["2"]}
+        all_open = [blocker_train, blocker_open, target_unlocked, target_blocked]
+
+        self.assertEqual(_open_blockers(target_unlocked, all_open), [])
+        self.assertEqual(_open_blockers(target_blocked, all_open), ["2"])
+
+        class _FakeTracker:
+            def get_issue(self, issue_id: str):
+                return next(it for it in all_open if str(it["number"]) == str(issue_id))
+
+            def list_open_issues(self):
+                return all_open
+
+            def update_issue(self, issue_id: str, *, labels=None, state=None):
+                return {}
+
+            def add_comment(self, issue_id: str, body: str):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(Path(td))
+            claimed = claim_issue("o/r", cfg, "tok", issue_number=3, branch="feat/t1", env="cloud", tracker=_FakeTracker())
+            self.assertEqual(claimed["number"], 3)
+            with self.assertRaises(WorkQueueError):
+                claim_issue("o/r", cfg, "tok", issue_number=4, branch="feat/t2", env="cloud", tracker=_FakeTracker())
+
+    def test_windows_free_ram_probe_handles_mocked_kernel32(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import ctypes
+        from rule0.queue import _probe_windows_free_ram_gb
+
+        def _fake_global_mem(ref):
+            ref._obj.ullAvailPhys = 8 * (1024**3)
+            return 1
+
+        fake_kernel32 = MagicMock()
+        fake_kernel32.GlobalMemoryStatusEx.side_effect = _fake_global_mem
+        fake_windll = MagicMock(kernel32=fake_kernel32)
+        with patch.object(ctypes, "windll", fake_windll, create=True):
+            self.assertEqual(_probe_windows_free_ram_gb(), 8.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,8 +159,50 @@ def _stmt_always_exits(stmt: ast.stmt) -> bool:
     return False
 
 
+def _stmt_may_escape_without_exit(stmt: ast.stmt, *, inside_loop: bool = False) -> bool:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return False
+    if isinstance(stmt, (ast.Return, ast.Yield, ast.YieldFrom)):
+        return True
+    if isinstance(stmt, (ast.Break, ast.Continue)):
+        return not inside_loop
+    if isinstance(stmt, ast.If):
+        return any(_stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.body) or any(
+            _stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.orelse
+        )
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        return any(_stmt_may_escape_without_exit(s, inside_loop=True) for s in stmt.body) or any(
+            _stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.orelse
+        )
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return any(_stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.body)
+    if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+        return (
+            any(_stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.body)
+            or any(_stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.orelse)
+            or any(
+                _stmt_may_escape_without_exit(s, inside_loop=inside_loop)
+                for h in stmt.handlers
+                for s in h.body
+            )
+            or any(_stmt_may_escape_without_exit(s, inside_loop=inside_loop) for s in stmt.finalbody)
+        )
+    if isinstance(stmt, ast.Match):
+        return any(
+            _stmt_may_escape_without_exit(s, inside_loop=inside_loop)
+            for case in stmt.cases
+            for s in case.body
+        )
+    return False
+
+
 def _stmts_always_exit(stmts: Sequence[ast.stmt]) -> bool:
-    return any(_stmt_always_exits(s) for s in stmts)
+    for stmt in stmts:
+        if _stmt_always_exits(stmt):
+            return True
+        if _stmt_may_escape_without_exit(stmt):
+            return False
+    return False
 
 
 def handler_raises_or_exits(handler: ast.ExceptHandler) -> bool:

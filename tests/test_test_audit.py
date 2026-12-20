@@ -263,6 +263,33 @@ class TestTestAudit(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 test_audit_main(["--repo-root", str(root), "--junit-xml", str(ok_xml), "--fail-on-budget"])
 
+    def test_static_scan_catches_aliased_subprocess_imports_and_fixtures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "tests"
+            tdir.mkdir()
+            (tdir / "test_aliases_and_fixtures.py").write_text(
+                "import subprocess as sp\n"
+                "import sys\n"
+                "import time\n"
+                "from subprocess import run as srun\n"
+                "def setUp(self):\n"
+                "    time.sleep(0.5)\n"
+                "@pytest.fixture\n"
+                "def sleepy_fixture():\n"
+                "    time.sleep(0.4)\n"
+                "def test_alias_loops():\n"
+                "    for _ in range(2):\n"
+                "        sp.run([sys.executable, '-c', 'pass'], timeout=5)\n"
+                "        srun([sys.executable, '-c', 'pass'], timeout=5)\n",
+                encoding="utf-8",
+            )
+            viols = audit_test_files_static(root, test_dirs=("tests",))
+            self.assertTrue(any("[TestSleepCall]" in v and "setUp" in v for v in viols), viols)
+            self.assertTrue(any("[TestSleepCall]" in v and "sleepy_fixture" in v for v in viols), viols)
+            loop_hits = [v for v in viols if "[TestSubprocessLoop]" in v]
+            self.assertEqual(len(loop_hits), 2, viols)
+
 
 if __name__ == "__main__":
     unittest.main()

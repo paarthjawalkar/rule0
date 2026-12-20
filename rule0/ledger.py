@@ -83,6 +83,7 @@ def _resolve_ledger_path(bench_dir: Path, ledger_filename: Optional[str]) -> Pat
     return primary
 _LOCK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
 _PRECISION_KEY_RE = re.compile(r"^(?P<prefix>.*)precision(?P<suffix>_at_[0-9]+.*|)$")
+_NON_HARMONIC_AGG_RE = re.compile(r"(?:^|[._-])(?:macro|weighted|samples|mean|avg)(?:[._-]|$)", re.IGNORECASE)
 _MLFLOW_UNSAFE_KEY_RE = re.compile(r"[^a-zA-Z0-9_\-./]+")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 
@@ -277,18 +278,22 @@ def check_metrics_prf1_consistency(
                         f"in triple member(s) {bad_keys}"
                     )
                 else:
-                    p = float(raw_p)
-                    r = float(raw_r)
-                    f1 = float(raw_f1)
-                    expected_f1 = (2.0 * p * r / (p + r)) if (p + r) > 0.0 else 0.0
-                    tol = fraction_tol if max(abs(p), abs(r), abs(f1)) <= 1.05 else percent_tol
-                    delta = abs(f1 - expected_f1)
-                    if delta > tol:
-                        issues.append(
-                            f"[LedgerPrecisionRecallF1Mismatch] {ctx}: triple "
-                            f"({p_label}={p:.4f}, {r_label}={r:.4f}, {f1_label}={f1:.4f}) disagrees with "
-                            f"harmonic mean expected_f1={expected_f1:.4f} (delta={delta:.4f} > tol={tol})"
-                        )
+                    is_non_harmonic = bool(
+                        _NON_HARMONIC_AGG_RE.search(prefix) or _NON_HARMONIC_AGG_RE.search(path_prefix)
+                    )
+                    if not is_non_harmonic:
+                        p = float(raw_p)
+                        r = float(raw_r)
+                        f1 = float(raw_f1)
+                        expected_f1 = (2.0 * p * r / (p + r)) if (p + r) > 0.0 else 0.0
+                        tol = fraction_tol if max(abs(p), abs(r), abs(f1)) <= 1.05 else percent_tol
+                        delta = abs(f1 - expected_f1)
+                        if delta > tol:
+                            issues.append(
+                                f"[LedgerPrecisionRecallF1Mismatch] {ctx}: triple "
+                                f"({p_label}={p:.4f}, {r_label}={r:.4f}, {f1_label}={f1:.4f}) disagrees with "
+                                f"harmonic mean expected_f1={expected_f1:.4f} (delta={delta:.4f} > tol={tol})"
+                            )
         if isinstance(raw_p, dict):
             child_prefix = f"{path_prefix}.{key}" if path_prefix else key
             issues.extend(

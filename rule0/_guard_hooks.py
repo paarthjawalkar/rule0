@@ -337,10 +337,15 @@ def check_pr_integration_command_guard(
     inline_branches: Dict[Path, str] = {}
     created_inline: Set[Path] = set()
 
+    cur_dir = base_dir
     for tokens in _split_shell_commands(cmd_line):
+        next_dir = _advance_shell_cwd(tokens, cur_dir)
+        if next_dir is not None:
+            cur_dir = next_dir
+            continue
         exe = _exe_stem(tokens[0])
         if exe == "git":
-            seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, base_dir)
+            seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, cur_dir)
             if subcmd is None:
                 continue
             if subcmd == "worktree" and sub_args and sub_args[0] == "add":
@@ -398,7 +403,7 @@ def check_pr_integration_command_guard(
                 continue
             pr_subcmd = tokens[gh_idx + 1]
             pr_args = tokens[gh_idx + 2 :]
-            eff_br = inline_branches.get(base_dir) or resolve_git_branch(base_dir)
+            eff_br = inline_branches.get(cur_dir) or resolve_git_branch(cur_dir)
 
             if enforce_pr_integration and pr_subcmd == "merge":
                 has_squash = False
@@ -432,15 +437,130 @@ def check_pr_integration_command_guard(
             elif enforce_dependabot_gate and pr_subcmd == "close":
                 close_target = _extract_first_positional(pr_args, _GH_PR_CLOSE_VALUE_FLAGS)
                 if _CONSOLIDATION_BRANCH_RE.search(eff_br) and close_target != eff_br:
-                    if base_dir in created_inline or branch_not_yet_landed_on_main(
-                        base_dir, eff_br, default_branch=default_branch
+                    if cur_dir in created_inline or branch_not_yet_landed_on_main(
+                        cur_dir, eff_br, default_branch=default_branch
                     ):
-                        upstream_ref = resolve_upstream_default_ref(base_dir, default_branch=default_branch)
+                        upstream_ref = resolve_upstream_default_ref(cur_dir, default_branch=default_branch)
                         return (
                             f"[Dependabot Consolidation Gate] Do not run `gh pr close` while `{eff_br}` "
                             f"has not yet landed on `{upstream_ref}`. Merge into the default branch first so Dependabot "
                             "auto-closes superseded PRs without muting future version alerts."
                         )
+    return None
+
+
+_GIT_COMMIT_LONG_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--cleanup",
+        "--gpg-sign",
+        "--template",
+        "--untracked-files",
+        "--pathspec-from-file",
+    }
+)
+_GIT_COMMIT_SHORT_VALUE_CHARS: frozenset[str] = frozenset({"m", "F", "C", "c", "S", "t", "u"})
+
+
+def _advance_shell_cwd(tokens: Sequence[str], cur_dir: Path) -> Optional[Path]:
+    exe = _exe_stem(tokens[0])
+    if exe not in ("cd", "pushd"):
+        return None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-L", "-P", "-e", "-@"):
+            i += 1
+            continue
+        break
+    if i >= len(tokens):
+        return None
+    target = tokens[i].strip()
+    if not target or target == "-" or target == "~" or target.startswith("~/"):
+        return None
+    return _resolve_cmd_dir(cur_dir, target)
+
+
+def _git_commit_uses_all_flag(sub_args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(sub_args):
+        tok = sub_args[i]
+        if tok == "--":
+            return False
+        if tok == "--all":
+            return True
+        if tok in _GIT_COMMIT_LONG_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            chars = tok[1:]
+            for idx, ch in enumerate(chars):
+                if ch == "a":
+                    return True
+                if ch in _GIT_COMMIT_SHORT_VALUE_CHARS:
+                    if idx == len(chars) - 1:
+                        i += 1
+                    break
+            i += 1
+            continue
+        i += 1
+    return False
+
+
+def classify_diff_guard_mode(cmd_line: str, cmd_worktree: Path) -> Optional[str]:
+    """Return ``'staged'``, ``'working_tree'``, or ``None`` for a shell command line.
+
+    Standalone ``git [-C <dir>] commit`` runs against the staged index (matching Git's
+    ``pre-commit`` hook), whereas ``git commit -a``, ``git add ... && git commit``,
+    ``git push``, non-``--ff-only`` ``git merge``, and ``gh pr create/merge`` inspect
+    the working tree.
+    """
+    saw_commit = False
+    saw_add_before_commit = False
+    saw_commit_all = False
+    saw_working_tree_release = False
+    saw_git_add = False
+    cur_dir = cmd_worktree
+    for tokens in _split_shell_commands(cmd_line):
+        next_dir = _advance_shell_cwd(tokens, cur_dir)
+        if next_dir is not None:
+            cur_dir = next_dir
+            continue
+        exe = _exe_stem(tokens[0])
+        if exe == "git":
+            _seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, cur_dir)
+            if subcmd == "add":
+                saw_git_add = True
+            elif subcmd == "commit":
+                saw_commit = True
+                if saw_git_add:
+                    saw_add_before_commit = True
+                if _git_commit_uses_all_flag(sub_args):
+                    saw_commit_all = True
+            elif subcmd == "push":
+                saw_working_tree_release = True
+            elif subcmd == "merge" and not _is_ff_only_git_merge(sub_args):
+                saw_working_tree_release = True
+        elif exe == "gh":
+            if "pr" in tokens and ("merge" in tokens or "create" in tokens):
+                saw_working_tree_release = True
+    if saw_working_tree_release or saw_commit_all or saw_add_before_commit:
+        return "working_tree"
+    if saw_commit:
+        return "staged"
     return None
 
 
@@ -469,10 +589,17 @@ def classify_release_cmd(
 
     audit_root = cmd_worktree if _is_git_repo_root(cmd_worktree) else fallback_root
     locked_root = False
+    cur_dir = cmd_worktree
     for tokens in _split_shell_commands(cmd_line):
+        next_dir = _advance_shell_cwd(tokens, cur_dir)
+        if next_dir is not None:
+            cur_dir = next_dir
+            if _is_git_repo_root(cur_dir) and not locked_root:
+                audit_root = cur_dir
+            continue
         exe = _exe_stem(tokens[0])
         if exe == "git":
-            seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, cmd_worktree)
+            seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, cur_dir)
             is_ff_merge = subcmd == "merge" and _is_ff_only_git_merge(sub_args)
             if _is_git_repo_root(seg_dir) and not is_ff_merge and not locked_root:
                 audit_root = seg_dir

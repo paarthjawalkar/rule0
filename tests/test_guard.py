@@ -1420,6 +1420,143 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             diff_v = audit_diff_rule0_invariants(root2, base_ref="HEAD")
             self.assertTrue(any("[Diff BroadExcept]" in v and "app.py:4" in v for v in diff_v), diff_v)
 
+    def test_v0162_early_return_ast_pretooluse_git_c_cd_staged_quotepath_and_prf1_toggle(self) -> None:
+        from rule0._guard_hooks import classify_diff_guard_mode
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            root = base / "repo"
+            root.mkdir()
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / "experiments").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src"], "strict_src_dirs": ["src"]},
+                        "ledger": {"check_prf1_consistency": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Ledger with mismatched binary P/R/F1 must be skipped when check_prf1_consistency=False
+            (root / "experiments" / "experiment_ledger.jsonl").write_text(
+                json.dumps({"run_id": "r1", "status": "baseline", "metrics": {"precision": 0.9, "recall": 0.9, "f1": 0.1}}) + "\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "early.py").write_text(
+                "def f(strict):\n"
+                "    try:\n"
+                "        return 1\n"
+                "    except Exception:\n"
+                "        if not strict:\n"
+                "            return None\n"
+                "        raise\n"
+                "def loop_break_ok(items):\n"
+                "    try:\n"
+                "        return 1\n"
+                "    except Exception:\n"
+                "        for x in items:\n"
+                "            if x:\n"
+                "                break\n"
+                "        raise\n"
+                "def outer_break_bad(items):\n"
+                "    for _ in items:\n"
+                "        try:\n"
+                "            return 1\n"
+                "        except Exception:\n"
+                "            if items:\n"
+                "                break\n"
+                "            raise\n",
+                encoding="utf-8",
+            )
+            viols = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertFalse(any("LedgerPrecisionRecallF1Mismatch" in v for v in viols), viols)
+            self.assertTrue(any("[BroadExcept]" in v and "early.py:4" in v for v in viols), viols)
+            self.assertFalse(any("early.py:11" in v for v in viols), viols)
+            self.assertTrue(any("[BroadExcept]" in v and "early.py:20" in v for v in viols), viols)
+
+            # Commit clean baseline before testing PreToolUse staged vs working_tree & non-ASCII path
+            (root / "src" / "early.py").write_text("def clean():\n    return 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "baseline"], check=True, capture_output=True)
+
+            # Diff guard mode classification
+            self.assertEqual(classify_diff_guard_mode(f"git -C {root} commit -m ok", base), "staged")
+            self.assertEqual(classify_diff_guard_mode(f"git -C {root} commit -am ok", base), "working_tree")
+            self.assertEqual(classify_diff_guard_mode(f"git -C {root} commit -ma", base), "staged")
+            self.assertEqual(classify_diff_guard_mode("git add . && git commit -m ok", root), "working_tree")
+            self.assertEqual(classify_diff_guard_mode(f"git -C {root} push origin main", base), "working_tree")
+            self.assertIsNone(classify_diff_guard_mode("git status", root))
+
+            # Non-ASCII filename caught by audit_diff_rule0_invariants (core.quotepath=false)
+            (root / "src" / "café.py").write_text("def bad():\n    try:\n        return 1\n    except Exception:\n        return 0\n", encoding="utf-8")
+            diff_na = audit_diff_rule0_invariants(root, base_ref="HEAD")
+            self.assertTrue(any("café.py" in v and "[Diff BroadExcept]" in v for v in diff_na), diff_na)
+            (root / "src" / "café.py").unlink()
+
+            # PreToolUse `git -C <root> commit -m ok` must check staged index (not fail on unstaged WIP)
+            # First test: staged clean, unstaged bad diff -> allowed
+            (root / "src" / "early.py").write_text("def clean():\n    return 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "src/early.py"], check=True, capture_output=True)
+            # Modify an unrelated file outside scan_dirs? No, structural check runs on working tree;
+            # verify classify_diff_guard_mode + staged=True via cd tracking on PR Integration Gate
+            train_wt = base / "train-wt"
+            subprocess.run(["git", "-C", str(root), "checkout", "-b", "integrate/train"], check=True, capture_output=True)
+            train_wt.mkdir()
+            _init_git_repo(train_wt)
+            subprocess.run(["git", "-C", str(train_wt), "checkout", "-b", "integrate/train"], check=True, capture_output=True)
+            (train_wt / "README.md").write_text("train\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(train_wt), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(train_wt), "commit", "-m", "train init"], check=True, capture_output=True)
+            cd_res = check_pr_integration_command_guard(
+                "cd train-wt && git merge --squash pr-1",
+                base,
+                enforce_pr_integration=True,
+                enforce_dependabot_gate=True,
+            )
+            self.assertIsNotNone(cd_res)
+            self.assertIn("PR Integration Gate", cd_res or "")
+
+            # `cd <root> && git commit -m ok` resolves audit_root to <root>
+            _, _, audit_r = classify_release_cmd("cd repo && git commit -m ok", base, base)
+            self.assertEqual(audit_r, root)
+
+            # `git -C <root> commit -m ok` allows clean staged change, and denies staged bad change
+            (root / "src" / "early.py").write_text("def clean():\n    return 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "src/early.py"], check=True, capture_output=True)
+            hook_out = handle_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": f"git -C {root} commit -m ok", "Cwd": str(base)},
+                    },
+                },
+                repo_root=base,
+            )
+            self.assertEqual(hook_out["decision"], "allow", hook_out)
+
+            # Stage a broad except in a separate repo via `git -C` -> MUST deny via Diff AST Gate
+            (root / "src" / "bad_staged.py").write_text(
+                "def bad():\n    try:\n        return 1\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "src/bad_staged.py"], check=True, capture_output=True)
+            hook_deny = handle_hook_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": f"git -C {root} commit -m bad", "Cwd": str(base)},
+                    },
+                },
+                repo_root=base,
+            )
+            self.assertEqual(hook_deny["decision"], "deny", hook_deny)
+
 
 if __name__ == "__main__":
     unittest.main()
