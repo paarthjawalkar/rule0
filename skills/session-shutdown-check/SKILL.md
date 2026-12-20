@@ -17,7 +17,7 @@ Execute whenever the user types **`ssc`** or **`session shutdown check`** (case-
 ## Audit Checklist (All 3 Categories)
 
 ### 1. Conversation & Ephemeral Context (Lost Once Session Closes)
-- **Unlogged ideas, bugs, or Rule 0 follow-ups:** Draft ready-to-file issue specs (`title`, `area:*`, T-shirt size `XS`–`XL`, target files, queue lane).
+- **Unlogged ideas, bugs, or Rule 0 follow-ups:** Flag any prose-only `Follow-ups / Unlogged Discoveries:` bullet lacking a clickable GitHub issue URL or explicit waiver, and draft ready-to-file issue specs (`title`, `area:*`, T-shirt size `XS`–`XL`, target files, queue lane).
 - **Defense-loop gaps (`LOOKING_FOR_TROUBLE.md` §5):** Flag any `P0`/`P1` or recurring bug class discovered this session that should be promoted to `scripts/rule0_repo_checks.py`, `docs/agents/DOMAIN_PROBES.md`, or upstream `rule0`.
 - **Unconfirmed next steps & promises:** Verify every agreed next step or check was actually executed with evidence.
 - **Unresolved decisions / pending authorizations:** Flag open `needs-decision` trade-offs, `"do the workaround"` gates, or pending merge/release/deploy approvals.
