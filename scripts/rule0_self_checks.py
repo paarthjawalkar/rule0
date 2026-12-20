@@ -15,10 +15,12 @@ Enforces non-negotiable release & documentation parity invariants:
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 from typing import Any, List, Optional, Tuple
 
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -26,7 +28,15 @@ _TAG_SEMVER_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _SEMVER_PIN_RE = re.compile(r"\bv(\d+\.\d+\.\d+)\b")
 
 CANONICAL_VERSION_RELPATH = "adapters/antigravity/plugin.json"
-PINNED_DOC_RELPATHS: Tuple[str, ...] = ("README.md", "HARNESS_INTEGRATION.md")
+INIT_RELPATH = "rule0/__init__.py"
+PYPROJECT_RELPATH = "pyproject.toml"
+CHANGELOG_RELPATH = "CHANGELOG.md"
+PINNED_DOC_RELPATHS: Tuple[str, ...] = (
+    "README.md",
+    "HARNESS_INTEGRATION.md",
+    "enforcement/github-actions/rule0-ci.yml",
+    "skills/adopt-rule0/SKILL.md",
+)
 
 
 def _parse_canonical_version(root: Path, violations: List[str]) -> Optional[Tuple[str, Tuple[int, int, int]]]:
@@ -54,6 +64,100 @@ def _parse_canonical_version(root: Path, violations: List[str]) -> Optional[Tupl
         )
         return None
     return clean_ver, (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _check_package_init_version(root: Path, expected_ver: str, violations: List[str]) -> None:
+    init_path = root / INIT_RELPATH
+    if not init_path.is_file():
+        violations.append(f"[SelfCheckVersion] Missing {INIT_RELPATH}")
+        return
+    try:
+        tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=INIT_RELPATH)
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        violations.append(f"[SelfCheckVersion] Failed parsing {INIT_RELPATH}: {exc}")
+        return
+    found_ver: Optional[str] = None
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            found_ver = node.value.value.strip()
+            break
+    if not found_ver:
+        violations.append(f"[SelfCheckVersion] {INIT_RELPATH} is missing string literal assignment '__version__'")
+        return
+    if found_ver != expected_ver:
+        violations.append(
+            f"[SelfCheckVersion] {INIT_RELPATH} __version__ ({found_ver!r}) does not match "
+            f"{CANONICAL_VERSION_RELPATH} ({expected_ver!r})"
+        )
+
+
+def _check_pyproject_version(root: Path, expected_ver: str, violations: List[str]) -> None:
+    pyproject_path = root / PYPROJECT_RELPATH
+    if not pyproject_path.is_file():
+        violations.append(f"[SelfCheckVersion] Missing {PYPROJECT_RELPATH}")
+        return
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        violations.append(f"[SelfCheckVersion] Failed parsing {PYPROJECT_RELPATH}: {exc}")
+        return
+    project = data.get("project")
+    raw_ver = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(raw_ver, str) or not raw_ver.strip():
+        violations.append(f"[SelfCheckVersion] {PYPROJECT_RELPATH} is missing string field [project].version")
+        return
+    clean_ver = raw_ver.strip()
+    if clean_ver != expected_ver:
+        violations.append(
+            f"[SelfCheckVersion] {PYPROJECT_RELPATH} [project].version ({clean_ver!r}) does not match "
+            f"{CANONICAL_VERSION_RELPATH} ({expected_ver!r})"
+        )
+
+
+def _check_changelog_upgrade_notes(root: Path, expected_ver: str, violations: List[str]) -> None:
+    changelog_path = root / CHANGELOG_RELPATH
+    if not changelog_path.is_file():
+        violations.append(f"[SelfCheckChangelog] Missing {CHANGELOG_RELPATH}")
+        return
+    try:
+        text = changelog_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        violations.append(f"[SelfCheckChangelog] Failed reading {CHANGELOG_RELPATH}: {exc}")
+        return
+
+    heading_re = re.compile(rf"^##\s+{re.escape(expected_ver)}(?:\s|$)")
+    lines = text.splitlines()
+    start_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if heading_re.match(line.strip()):
+            start_idx = idx
+            break
+    if start_idx is None:
+        violations.append(
+            f"[SelfCheckChangelog] {CHANGELOG_RELPATH} is missing a '## {expected_ver}' entry matching "
+            f"{CANONICAL_VERSION_RELPATH}"
+        )
+        return
+
+    section_lines: List[str] = []
+    for line in lines[start_idx + 1 :]:
+        if line.strip().startswith("## "):
+            break
+        section_lines.append(line.strip())
+
+    has_upgrade_notes = any(
+        re.match(r"^###\s+Upgrade\s+Notes\b", ln, re.IGNORECASE) for ln in section_lines
+    )
+    if not has_upgrade_notes:
+        violations.append(
+            f"[SelfCheckChangelog] {CHANGELOG_RELPATH} section '## {expected_ver}' is missing a "
+            "'### Upgrade Notes' subsection documenting impact on existing consumers"
+        )
 
 
 def _check_doc_version_pins(
@@ -201,6 +305,9 @@ def audit_repo(repo_root: Path, config: Any) -> List[str]:
     if parsed is not None:
         version_str, ver_tuple = parsed
         expected_tag = f"v{version_str}"
+        _check_package_init_version(root, version_str, violations)
+        _check_pyproject_version(root, version_str, violations)
+        _check_changelog_upgrade_notes(root, version_str, violations)
         _check_doc_version_pins(root, expected_tag, violations)
         _check_git_release_tags(root, expected_tag, ver_tuple, violations)
 
