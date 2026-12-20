@@ -337,7 +337,10 @@ class TestRule0SelfChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _write_minimal_repo(root)
-            (root / "rule0" / "guard.py").write_text("def main():\n    return 0\n", encoding="utf-8")
+            (root / "rule0" / "guard.py").write_text(
+                "import argparse\n\ndef main():\n    argparse.ArgumentParser()\n    return 0\n",
+                encoding="utf-8",
+            )
             viols = self.self_checks.audit_repo(root, None)
             self.assertTrue(any("[SelfCheckCLIScripts]" in v and "rule0.guard:main" in v for v in viols))
 
@@ -352,7 +355,7 @@ class TestRule0SelfChecks(unittest.TestCase):
             root = Path(td)
             _write_minimal_repo(root)
             (root / "rule0" / "guard.py").write_text(
-                "from rule0.config import load_config\n\ndef main():\n    return 0\n",
+                "import argparse\nfrom rule0.config import load_config\n\ndef main():\n    argparse.ArgumentParser()\n    return 0\n",
                 encoding="utf-8",
             )
             (root / "pyproject.toml").write_text(
@@ -362,13 +365,28 @@ class TestRule0SelfChecks(unittest.TestCase):
             viols = self.self_checks.audit_repo(root, None)
             self.assertTrue(any("[SelfCheckCLIBootstrap]" in v and "guard.py" in v for v in viols))
 
-        # Every real rule0 CLI with `def main(` must run directly as `python3 rule0/<mod>.py --help`
+        # Dynamically discover EVERY public rule0/*.py CLI defining top-level `def main(`
+        # so new CLIs (like bootstrap.py and test_audit.py) can never be omitted from a hardcoded tuple.
+        import ast
+        from concurrent.futures import ThreadPoolExecutor
         import os
         import sys
 
+        discovered = []
+        for py_file in sorted((REPO_ROOT / "rule0").glob("*.py")):
+            if py_file.name == "__init__.py" or py_file.name.startswith("_"):
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
+            if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body):
+                discovered.append(py_file)
+        discovered_names = {p.name for p in discovered}
+        self.assertTrue(discovered_names)
+        self.assertIn("bootstrap.py", discovered_names)
+        self.assertIn("test_audit.py", discovered_names)
+
         clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        for cli_name in ("guard.py", "spec.py", "ledger.py", "split_audit.py", "queue.py", "train.py", "worktree.py"):
-            cli_path = REPO_ROOT / "rule0" / cli_name
+
+        def _probe_cli(cli_path: Path) -> tuple[str, subprocess.CompletedProcess[str]]:
             proc = subprocess.run(
                 [sys.executable, str(cli_path), "--help"],
                 cwd=str(REPO_ROOT / "tests"),
@@ -377,7 +395,48 @@ class TestRule0SelfChecks(unittest.TestCase):
                 text=True,
                 check=False,
             )
+            return cli_path.name, proc
+
+        with ThreadPoolExecutor(max_workers=min(8, len(discovered))) as pool:
+            results = list(pool.map(_probe_cli, discovered))
+        for cli_name, proc in results:
             self.assertEqual(proc.returncode, 0, f"{cli_name} --help failed: {proc.stderr}")
+            self.assertIn("usage:", proc.stdout.lower(), f"{cli_name} --help did not print usage: {proc.stdout!r}")
+
+    def test_cli_uses_argparse_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_minimal_repo(root)
+            (root / "rule0" / "guard.py").write_text("def main():\n    return 0\n", encoding="utf-8")
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "rule0"\nversion = "0.11.0"\n\n[project.scripts]\nrule0-guard = "rule0.guard:main"\n',
+                encoding="utf-8",
+            )
+            viols = self.self_checks.audit_repo(root, None)
+            self.assertTrue(any("[SelfCheckCLIHelp]" in v and "guard.py" in v for v in viols), viols)
+
+            (root / "rule0" / "guard.py").write_text(
+                "import argparse\n\ndef main():\n    argparse.ArgumentParser().parse_args()\n    return 0\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self.self_checks.audit_repo(root, None), [])
+
+    def test_no_hardcoded_origin_main_fails_closed_unless_fallback_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_minimal_repo(root)
+            (root / "rule0" / "guard.py").write_text(
+                'def f():\n    return "origin/main"\n',
+                encoding="utf-8",
+            )
+            viols = self.self_checks.audit_repo(root, None)
+            self.assertTrue(any("[SelfCheckDefaultBranch]" in v and "guard.py" in v for v in viols), viols)
+
+            (root / "rule0" / "guard.py").write_text(
+                'def f():\n    for c in ("origin/main", "origin/master"):\n        pass\n    return "origin/main"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(self.self_checks.audit_repo(root, None), [])
 
 
 if __name__ == "__main__":

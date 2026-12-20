@@ -48,6 +48,45 @@ VALID_TIERS: frozenset[str] = frozenset(
     }
 )
 
+VALID_HAZARD_SEVERITIES: frozenset[str] = frozenset(
+    {
+        "critical",
+        "high",
+        "medium",
+        "low",
+    }
+)
+
+_HAZARD_SEVERITY_ORDER: Dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+}
+
+VALID_HAZARD_STATUSES: frozenset[str] = frozenset(
+    {
+        "mitigated",
+        "accepted_risk",
+        "open",
+    }
+)
+
+_HAZARD_ID_RE = re.compile(r"^HAZ-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+
+HAZ_REQUIRED_FRONTMATTER_KEYS: Tuple[str, ...] = (
+    "id",
+    "title",
+    "severity",
+    "status",
+    "affected_nodes",
+    "capabilities",
+    "mitigated_by_decisions",
+    "mitigating_contracts",
+    "verification_tests",
+    "reopen_triggers",
+)
+
 VALID_DECISION_STATUSES: frozenset[str] = frozenset(
     {
         "accepted",
@@ -1500,19 +1539,193 @@ def _collect_pending_decisions(decs: Mapping[str, Mapping[str, Any]]) -> List[Di
     return pending
 
 
+def _validate_hazards(
+    spec_path: Path,
+    repo_root: Path,
+    spec_rel: str,
+    nodes_by_id: Mapping[str, Mapping[str, Any]],
+    caps: Mapping[str, Mapping[str, Any]],
+    decs: Mapping[str, Mapping[str, Any]],
+    errors: List[str],
+    *,
+    configured_hazards_dir: Optional[str] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    if configured_hazards_dir is not None:
+        try:
+            resolved_dir = resolve_inside_root(
+                configured_hazards_dir, repo_root, field="hazards_dir", source="Hazards"
+            )
+        except SpecGuardError as exc:
+            errors.append(f"[Hazards] {exc}")
+            return {}, set()
+        if not resolved_dir.is_dir():
+            errors.append(f"[Hazards] Configured hazards directory does not exist: {configured_hazards_dir!r}")
+            return {}, set()
+    else:
+        default_dir = spec_path / "hazards"
+        if not (default_dir.exists() or default_dir.is_symlink()):
+            return {}, set()
+        try:
+            resolved_dir, _ = _ensure_path_inside_root(default_dir, repo_root, source=f"{spec_rel}/hazards")
+        except SpecGuardError as exc:
+            errors.append(f"[Hazards] {exc}")
+            return {}, set()
+        if not resolved_dir.is_dir():
+            errors.append(f"[Hazards] Hazards path is not a directory: {spec_rel}/hazards")
+            return {}, set()
+
+    root_res = repo_root.resolve()
+    hazards: Dict[str, Dict[str, Any]] = {}
+    referenced_contracts: Set[str] = set()
+
+    for haz_file in sorted(resolved_dir.glob("HAZ-*.md")):
+        try:
+            resolved_haz, rel = _ensure_path_inside_root(
+                haz_file, repo_root, source=f"{haz_file.parent.name}/{haz_file.name}"
+            )
+            raw = resolved_haz.read_text(encoding="utf-8")
+            parsed = parse_yaml_subset_frontmatter(raw, source=rel)
+        except (OSError, UnicodeDecodeError, SpecGuardError) as exc:
+            errors.append(f"[Hazards] {exc}")
+            continue
+
+        if not parsed.body.strip():
+            errors.append(f"[Hazards] {rel}: hazard body must not be empty")
+
+        fm = parsed.frontmatter
+        missing_keys = [k for k in HAZ_REQUIRED_FRONTMATTER_KEYS if k not in fm]
+        if missing_keys:
+            errors.append(f"[Hazards] {rel}: missing required frontmatter keys {missing_keys}")
+            continue
+
+        ok_id, hid = _collect_field(_require_nonempty_str, fm["id"], field="id", source=rel, errors=errors, prefix="[Hazards]", default="")
+        ok_title, title = _collect_field(_require_nonempty_str, fm["title"], field="title", source=rel, errors=errors, prefix="[Hazards]", default="")
+        ok_sev, severity = _collect_field(_require_nonempty_str, fm["severity"], field="severity", source=rel, errors=errors, prefix="[Hazards]", default="")
+        ok_status, status = _collect_field(_require_nonempty_str, fm["status"], field="status", source=rel, errors=errors, prefix="[Hazards]", default="")
+        ok_nodes, affected_nodes = _collect_field(_require_str_list, fm["affected_nodes"], field="affected_nodes", source=rel, errors=errors, prefix="[Hazards]", default=[], allow_empty=False)
+        ok_caps, cap_refs = _collect_field(_require_str_list, fm["capabilities"], field="capabilities", source=rel, errors=errors, prefix="[Hazards]", default=[])
+        ok_decs, dec_refs = _collect_field(_require_str_list, fm["mitigated_by_decisions"], field="mitigated_by_decisions", source=rel, errors=errors, prefix="[Hazards]", default=[])
+        ok_ctrs, ctr_refs = _collect_field(_require_str_list, fm["mitigating_contracts"], field="mitigating_contracts", source=rel, errors=errors, prefix="[Hazards]", default=[])
+        ok_tests, test_refs = _collect_field(_require_str_list, fm["verification_tests"], field="verification_tests", source=rel, errors=errors, prefix="[Hazards]", default=[])
+        ok_triggers, reopen_triggers = _collect_field(_require_str_list, fm["reopen_triggers"], field="reopen_triggers", source=rel, errors=errors, prefix="[Hazards]", default=[], allow_empty=False)
+
+        tracking_issues: List[str] = []
+        ok_tracking = True
+        if "tracking_issues" in fm and fm["tracking_issues"] is not None:
+            raw_ti = fm["tracking_issues"]
+            if not isinstance(raw_ti, list):
+                errors.append(f"[Hazards] {rel}: Field 'tracking_issues' must be a list")
+                ok_tracking = False
+            else:
+                for idx_ti, item in enumerate(raw_ti):
+                    ok_one, norm_ti = _collect_field(
+                        _validate_tracking_issue,
+                        item,
+                        field=f"tracking_issues[{idx_ti}]",
+                        source=rel,
+                        errors=errors,
+                        prefix="[Hazards]",
+                        default="",
+                    )
+                    if ok_one:
+                        tracking_issues.append(norm_ti)
+                    else:
+                        ok_tracking = False
+
+        if not all([ok_id, ok_title, ok_sev, ok_status, ok_nodes, ok_caps, ok_decs, ok_ctrs, ok_tests, ok_triggers, ok_tracking]):
+            continue
+
+        if not _HAZARD_ID_RE.match(hid):
+            errors.append(f"[Hazards] {rel}: id {hid!r} must match {_HAZARD_ID_RE.pattern}")
+        if hid != haz_file.stem:
+            errors.append(f"[Hazards] {rel}: id {hid!r} must match filename stem {haz_file.stem!r}")
+        if hid in hazards:
+            errors.append(f"[Hazards] {rel}: duplicate hazard id {hid!r}")
+            continue
+        if severity not in VALID_HAZARD_SEVERITIES:
+            errors.append(f"[Hazards] {rel}: invalid severity {severity!r}; allowed={sorted(VALID_HAZARD_SEVERITIES)}")
+        if status not in VALID_HAZARD_STATUSES:
+            errors.append(f"[Hazards] {rel}: invalid status {status!r}; allowed={sorted(VALID_HAZARD_STATUSES)}")
+
+        for nid in affected_nodes:
+            if nid not in nodes_by_id:
+                errors.append(f"[Hazards] {rel}: unknown affected_node {nid!r}")
+        for cid in cap_refs:
+            if cid not in caps:
+                errors.append(f"[Hazards] {rel}: unknown capability {cid!r}")
+        for did in dec_refs:
+            if did not in decs:
+                errors.append(f"[Hazards] {rel}: unknown mitigating decision {did!r}")
+
+        norm_contracts: List[str] = []
+        for c_ref in ctr_refs:
+            try:
+                resolved_c = resolve_inside_root(c_ref, repo_root, field="mitigating_contracts", source=rel)
+            except SpecGuardError as exc:
+                errors.append(f"[Hazards] {exc}")
+                continue
+            c_rel = resolved_c.relative_to(root_res).as_posix()
+            if not resolved_c.is_file():
+                errors.append(f"[Hazards] {rel}: mitigating_contract does not exist: {c_ref!r}")
+            else:
+                referenced_contracts.add(c_rel)
+            norm_contracts.append(c_rel)
+
+        norm_tests: List[str] = []
+        for t_ref in test_refs:
+            try:
+                resolved_t = resolve_inside_root(t_ref, repo_root, field="verification_tests", source=rel)
+            except SpecGuardError as exc:
+                errors.append(f"[Hazards] {exc}")
+                continue
+            t_rel = resolved_t.relative_to(root_res).as_posix()
+            if not resolved_t.is_file():
+                errors.append(f"[Hazards] {rel}: verification_test does not exist: {t_ref!r}")
+            norm_tests.append(t_rel)
+
+        if status == "mitigated":
+            if not dec_refs:
+                errors.append(f"[Hazards] {rel}: status 'mitigated' requires non-empty 'mitigated_by_decisions'")
+            if not test_refs:
+                errors.append(f"[Hazards] {rel}: status 'mitigated' requires non-empty 'verification_tests'")
+        if status == "open" and severity in ("critical", "high") and not tracking_issues:
+            errors.append(
+                f"[Hazards] {rel}: status 'open' with severity {severity!r} requires non-empty 'tracking_issues'"
+            )
+
+        hazards[hid] = {
+            "id": hid,
+            "path": rel,
+            "title": title,
+            "severity": severity,
+            "status": status,
+            "affected_nodes": sorted(set(affected_nodes)),
+            "capabilities": sorted(set(cap_refs)),
+            "mitigated_by_decisions": sorted(set(dec_refs)),
+            "mitigating_contracts": sorted(set(norm_contracts)),
+            "verification_tests": sorted(set(norm_tests)),
+            "reopen_triggers": list(reopen_triggers),
+            "tracking_issues": sorted(set(tracking_issues)),
+        }
+
+    return hazards, referenced_contracts
+
+
 def validate_spec(
     repo_root: Path,
     *,
     spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
     ledger_paths: Sequence[Path | str] = (),
     verify_ledger: bool = False,
     config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
-    """Validate all 5 layers of `spec/` fail-closed and return structured spec state."""
+    """Validate all 5 core layers (plus optional Layer 6 `hazards/`) of `spec/` fail-closed."""
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
     eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
+    eff_hazards_dir = hazards_dir if hazards_dir is not None else cfg.spec.hazards_dir
     errors: List[str] = []
 
     try:
@@ -1550,6 +1763,17 @@ def validate_spec(
     schemas_by_path = _validate_schemas(spec_path, root, spec_rel, errors)
     caps, contracts = _validate_capabilities(spec_path, root, spec_rel, nodes_by_id, schemas_by_path, errors)
     decs = _validate_decisions(spec_path, root, spec_rel, ledger_outcomes, errors)
+    hazards, haz_contracts = _validate_hazards(
+        spec_path,
+        root,
+        spec_rel,
+        nodes_by_id,
+        caps,
+        decs,
+        errors,
+        configured_hazards_dir=eff_hazards_dir,
+    )
+    contracts.update(haz_contracts)
 
     contracts_dir = spec_path / "contracts"
     if contracts_dir.exists() or contracts_dir.is_symlink():
@@ -1587,6 +1811,7 @@ def validate_spec(
         "capabilities": {k: caps[k] for k in sorted(caps)},
         "decisions": {k: decs[k] for k in sorted(decs)},
         "contracts": sorted(contracts),
+        "hazards": {k: hazards[k] for k in sorted(hazards)},
         "coverage": coverage,
         "pending_decisions": pending_decisions,
     }
@@ -1608,6 +1833,11 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
     contracts = list(validated["contracts"])
     coverage = validated["coverage"]
     pending_decisions = list(validated.get("pending_decisions") or ())
+    hazards_map = validated.get("hazards") or {}
+    hazards_list = sorted(
+        hazards_map.values(),
+        key=lambda h: (_HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]),
+    )
 
     anti_specs: List[Dict[str, str]] = []
     for dec in decisions:
@@ -1615,7 +1845,7 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
             anti_specs.append({"decision_id": dec["id"], "status": dec["status"], "anti_spec": anti})
     anti_specs.sort(key=lambda item: (item["decision_id"], item["anti_spec"]))
 
-    graph_payload = {
+    graph_payload: Dict[str, Any] = {
         "schema_version": "1.0",
         "spec_dir": validated["spec_dir"],
         "nodes": nodes,
@@ -1627,6 +1857,8 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
         "pending_decisions": pending_decisions,
         "coverage": coverage,
     }
+    if hazards_list:
+        graph_payload["hazards"] = hazards_list
     graph_json = json.dumps(graph_payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
 
     lines: List[str] = [
@@ -1735,6 +1967,26 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
             f"{_md_cell(anti['anti_spec'])} |"
         )
 
+    if hazards_list:
+        lines.extend(
+            [
+                "",
+                "## Hazard / FMEA Registry",
+                "",
+                "| ID | Severity | Status | Affected Nodes | Title | Mitigated By (DEC) | Verification Tests | Tracking Issues |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for haz in hazards_list:
+            lines.append(
+                f"| `{_md_cell(haz['id'])}` | `{_md_cell(haz['severity'])}` | `{_md_cell(haz['status'])}` | "
+                f"{_md_cell(', '.join(haz['affected_nodes']) or '-')} | "
+                f"{_md_cell(haz['title'])} | "
+                f"{_md_cell(', '.join(haz['mitigated_by_decisions']) or '-')} | "
+                f"{_md_cell(', '.join(haz['verification_tests']) or '-')} | "
+                f"{_md_cell(', '.join(haz['tracking_issues']) or '-')} |"
+            )
+
     lines.extend(
         [
             "",
@@ -1763,10 +2015,50 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
     return graph_json, "\n".join(lines)
 
 
+def _group_hazards_by_node(hazards_map: Mapping[str, Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    by_node: Dict[str, List[Dict[str, Any]]] = {}
+    for haz in hazards_map.values():
+        for nid in haz.get("affected_nodes") or ():
+            by_node.setdefault(nid, []).append(dict(haz))
+    for nid in by_node:
+        by_node[nid].sort(key=lambda h: (_HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]))
+    return {nid: by_node[nid] for nid in sorted(by_node)}
+
+
+def render_hazards_markdown(validated: Mapping[str, Any]) -> str:
+    """Render a subsystem-grouped Hazard / FMEA safety-case Markdown table."""
+    hazards_map = validated.get("hazards") or {}
+    if not hazards_map:
+        return "OK: 0 hazards registered."
+    by_node = _group_hazards_by_node(hazards_map)
+    lines: List[str] = [f"# Hazard / FMEA Safety-Case Readout ({len(hazards_map)} hazards)", ""]
+    for nid, items in by_node.items():
+        lines.extend(
+            [
+                f"## Node: `{nid}`",
+                "",
+                "| ID | Severity | Status | Title | Mitigated By | Contracts | Verification Tests | Tracking Issues |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for haz in items:
+            lines.append(
+                f"| `{_md_cell(haz['id'])}` | `{_md_cell(haz['severity'])}` | `{_md_cell(haz['status'])}` | "
+                f"{_md_cell(haz['title'])} | "
+                f"{_md_cell(', '.join(haz['mitigated_by_decisions']) or '-')} | "
+                f"{_md_cell(', '.join(haz['mitigating_contracts']) or '-')} | "
+                f"{_md_cell(', '.join(haz['verification_tests']) or '-')} | "
+                f"{_md_cell(', '.join(haz['tracking_issues']) or '-')} |"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 def compile_index(
     repo_root: Path,
     *,
     spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
     ledger_paths: Sequence[Path | str] = (),
     verify_ledger: bool = False,
@@ -1776,6 +2068,7 @@ def compile_index(
     validated = validate_spec(
         repo_root,
         spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
         ledger_path=ledger_path,
         ledger_paths=ledger_paths,
         verify_ledger=verify_ledger,
@@ -1810,6 +2103,7 @@ def check_index_fresh(
     repo_root: Path,
     *,
     spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
     ledger_paths: Sequence[Path | str] = (),
     verify_ledger: bool = False,
@@ -1819,6 +2113,7 @@ def check_index_fresh(
     validated = validate_spec(
         repo_root,
         spec_dir=spec_dir,
+        hazards_dir=hazards_dir,
         ledger_path=ledger_path,
         ledger_paths=ledger_paths,
         verify_ledger=verify_ledger,
@@ -2197,6 +2492,7 @@ def query_spec_context(
     targets: Sequence[str],
     *,
     spec_dir: Optional[str] = None,
+    hazards_dir: Optional[str] = None,
     ledger_path: Optional[Path] = None,
     ledger_paths: Sequence[Path | str] = (),
     verify_ledger: bool = False,
@@ -2205,9 +2501,9 @@ def query_spec_context(
 ) -> Dict[str, Any]:
     """Return the minimal SDID subgraph relevant to one or more file paths or spec IDs.
 
-    Each target matches (in order): exact node ID, capability ID, decision ID, or a
+    Each target matches (in order): exact node ID, capability ID, decision ID, hazard ID, or a
     repo-relative/in-repo path matched against node `module_globs`, capability path,
-    decision path, schema path, or contract path. Fails closed on unknown targets,
+    decision path, hazard path, schema path, or contract path. Fails closed on unknown targets,
     path escapes, or invalid spec state.
     """
     root = Path(repo_root).resolve()
@@ -2224,6 +2520,7 @@ def query_spec_context(
     validated = validate_spec(
         root,
         spec_dir=eff_spec_dir,
+        hazards_dir=hazards_dir,
         ledger_path=ledger_path,
         ledger_paths=ledger_paths,
         verify_ledger=verify_ledger,
@@ -2239,15 +2536,18 @@ def query_spec_context(
     nodes = validated["nodes"]
     caps = validated["capabilities"]
     decs = validated["decisions"]
+    hazards = validated.get("hazards") or {}
     schemas = validated["schemas"]
     contracts = set(validated["contracts"])
 
     caps_by_path = {c["path"]: cid for cid, c in caps.items()}
     decs_by_path = {d["path"]: did for did, d in decs.items()}
+    hazards_by_path = {h["path"]: hid for hid, h in hazards.items()}
 
     matched_node_ids: Set[str] = set()
     matched_cap_ids: Set[str] = set()
     matched_dec_ids: Set[str] = set()
+    matched_haz_ids: Set[str] = set()
     resolved_targets: List[Dict[str, Any]] = []
     errors: List[str] = []
 
@@ -2274,6 +2574,13 @@ def query_spec_context(
                 if cid in caps:
                     matched_node_ids.add(caps[cid]["owner_node"])
             resolved_targets.append({"target": target, "matched_by": "decision_id", "matches": [target]})
+            continue
+        if target in hazards:
+            matched_haz_ids.add(target)
+            matched_node_ids.update(hazards[target]["affected_nodes"])
+            matched_cap_ids.update(hazards[target]["capabilities"])
+            matched_dec_ids.update(hazards[target]["mitigated_by_decisions"])
+            resolved_targets.append({"target": target, "matched_by": "hazard_id", "matches": [target]})
             continue
 
         try:
@@ -2312,6 +2619,15 @@ def query_spec_context(
                     matched_node_ids.add(caps[cid]["owner_node"])
             resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "decision_path", "matches": [did]})
 
+        if rel_posix in hazards_by_path:
+            path_matched = True
+            hid = hazards_by_path[rel_posix]
+            matched_haz_ids.add(hid)
+            matched_node_ids.update(hazards[hid]["affected_nodes"])
+            matched_cap_ids.update(hazards[hid]["capabilities"])
+            matched_dec_ids.update(hazards[hid]["mitigated_by_decisions"])
+            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "hazard_path", "matches": [hid]})
+
         if rel_posix in schemas:
             path_matched = True
             ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["schemas"])
@@ -2331,7 +2647,7 @@ def query_spec_context(
         if not path_matched:
             errors.append(
                 f"[ContextQuery] Target {raw_target!r} matched 0 nodes, capabilities, decisions, "
-                f"schemas, or contracts in {validated['spec_dir']}"
+                f"hazards, schemas, or contracts in {validated['spec_dir']}"
             )
 
     if errors:
@@ -2352,6 +2668,14 @@ def query_spec_context(
         matched_dec_ids.update(cap["decisions"])
         matched_schema_paths.update(cap["schemas"])
         matched_contract_paths.update(cap["contracts"])
+
+    # Automatically inject all hazards linked to matched nodes or capabilities
+    for hid, haz in hazards.items():
+        if (set(haz["affected_nodes"]) & matched_node_ids) or (set(haz["capabilities"]) & matched_cap_ids):
+            matched_haz_ids.add(hid)
+    for hid in sorted(matched_haz_ids):
+        if hid in hazards:
+            matched_contract_paths.update(hazards[hid]["mitigating_contracts"])
 
     # Also keep directly queried schema/contract paths even if unreferenced by any capability
     for entry in resolved_targets:
@@ -2412,6 +2736,21 @@ def query_spec_context(
         if item["decision_id"] in matched_dec_ids
     ]
 
+    haz_list: List[Dict[str, Any]] = []
+    for hid in sorted(
+        matched_haz_ids,
+        key=lambda h: (_HAZARD_SEVERITY_ORDER.get(hazards[h]["severity"], 99), h) if h in hazards else (99, h),
+    ):
+        if hid not in hazards:
+            continue
+        h_copy = dict(hazards[hid])
+        if include_bodies:
+            h_path = resolve_inside_root(h_copy["path"], root, field="hazard_path", source="ContextQuery")
+            h_copy["body"] = parse_yaml_subset_frontmatter(
+                h_path.read_text(encoding="utf-8"), source=h_copy["path"]
+            ).body.strip()
+        haz_list.append(h_copy)
+
     return {
         "ok": True,
         "errors": [],
@@ -2426,6 +2765,7 @@ def query_spec_context(
         },
         "capabilities": cap_list,
         "decisions": dec_list,
+        "hazards": haz_list,
         "schemas": [dict(schemas[sp]) for sp in sorted(matched_schema_paths) if sp in schemas],
         "contracts": sorted(matched_contract_paths),
         "anti_specs": anti_specs,
@@ -2509,6 +2849,24 @@ def render_context_markdown(ctx: Mapping[str, Any]) -> str:
             f"| options: {'; '.join(item['options'])}{ti}"
         )
 
+    hazards = list(ctx.get("hazards") or ())
+    if hazards:
+        lines.extend(["", "## Hazards (FMEA — Do Not Reintroduce)"])
+        for haz in hazards:
+            lines.append(
+                f"- `{haz['id']}` (`{haz['severity']}`, `{haz['status']}`) — {haz['title']} (`{haz['path']}`)"
+            )
+            if haz.get("mitigated_by_decisions"):
+                lines.append(f"  - mitigated_by_decisions: {', '.join(haz['mitigated_by_decisions'])}")
+            if haz.get("verification_tests"):
+                lines.append(f"  - verification_tests: {', '.join(haz['verification_tests'])}")
+            if haz.get("reopen_triggers"):
+                lines.append(f"  - reopen_triggers: {'; '.join(haz['reopen_triggers'])}")
+            if haz.get("tracking_issues"):
+                lines.append(f"  - tracking_issues: {', '.join(haz['tracking_issues'])}")
+            if haz.get("body"):
+                lines.extend(["", haz["body"], ""])
+
     schemas = list(ctx.get("schemas") or ())
     contracts = list(ctx.get("contracts") or ())
     if schemas or contracts:
@@ -2531,7 +2889,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Spec directory relative to --repo-root (default: from rule0.json or 'spec')",
     )
-    parser.add_argument("--check", action="store_true", help="Validate all 5 clean-room spec layers fail-closed")
+    parser.add_argument(
+        "--hazards-dir",
+        type=str,
+        default=None,
+        help="Optional Layer 6 hazards directory relative to --repo-root (default: spec.hazards_dir or <spec_dir>/hazards if present)",
+    )
+    parser.add_argument("--check", action="store_true", help="Validate all 5 core clean-room spec layers (and optional Layer 6 hazards) fail-closed")
+    parser.add_argument("--hazards", action="store_true", help="Emit subsystem-grouped Hazard / FMEA safety-case readout")
     parser.add_argument("--compile-index", action="store_true", help="Write spec_graph.json and SPEC_INDEX.md")
     parser.add_argument("--check-index-fresh", action="store_true", help="Verify compiled index files match spec/")
     parser.add_argument(
@@ -2596,6 +2961,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not any(
         [
             args.check,
+            args.hazards,
             args.compile_index,
             args.check_index_fresh,
             args.coverage_report,
@@ -2607,7 +2973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ]
     ):
         parser.error(
-            "Specify at least one action: --check, --compile-index, --check-index-fresh, "
+            "Specify at least one action: --check, --hazards, --compile-index, --check-index-fresh, "
             "--coverage-report, --check-graph-imports, --check-module-coverage, "
             "--pending-decisions, --fail-on-blocking-decisions, or --context-for"
         )
@@ -2618,10 +2984,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     exit_code = 0
     json_payload: Dict[str, Any] = {"ok": True}
 
-    if args.check or args.coverage_report or args.pending_decisions or args.fail_on_blocking_decisions is not None:
+    if args.check or args.hazards or args.coverage_report or args.pending_decisions or args.fail_on_blocking_decisions is not None:
         res = validate_spec(
             root,
             spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
             ledger_paths=args.ledger_path,
             verify_ledger=args.verify_ledger,
             config=cfg,
@@ -2639,18 +3006,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "capabilities": len(res.get("capabilities", {})),
                         "decisions": len(res.get("decisions", {})),
                         "contracts": len(res.get("contracts", [])),
+                        "hazards": len(res.get("hazards", {})),
                         "pending_decisions": len(res.get("pending_decisions", [])),
                     },
                 }
             else:
                 if res["ok"]:
+                    haz_n = len(res.get("hazards", {}))
+                    haz_suffix = f", {haz_n} hazards" if haz_n > 0 else ""
                     print(
                         f"OK: {len(res['nodes'])} nodes, {len(res['schemas'])} schemas, "
-                        f"{len(res['capabilities'])} capabilities, {len(res['decisions'])} decisions validated in {res['spec_dir']}"
+                        f"{len(res['capabilities'])} capabilities, {len(res['decisions'])} decisions{haz_suffix} validated in {res['spec_dir']}"
                     )
                 else:
                     for err in res["errors"]:
                         print(f"SPEC VIOLATION: {err}")
+
+        if args.hazards:
+            haz_map = res.get("hazards") or {}
+            by_node = _group_hazards_by_node(haz_map)
+            haz_items = sorted(
+                haz_map.values(),
+                key=lambda h: (_HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]),
+            )
+            if args.json:
+                json_payload["hazards"] = {
+                    "ok": res["ok"],
+                    "errors": res["errors"],
+                    "count": len(haz_items),
+                    "by_node": by_node,
+                    "items": haz_items,
+                }
+            else:
+                if not res["ok"] and not args.check:
+                    for err in res["errors"]:
+                        print(f"SPEC VIOLATION: {err}")
+                print(render_hazards_markdown(res))
 
         if args.coverage_report:
             cov = res.get("coverage", {"source_issues": [], "source_prs": [], "issue_count": 0, "pr_count": 0})
@@ -2723,6 +3114,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         comp = compile_index(
             root,
             spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
             ledger_paths=args.ledger_path,
             verify_ledger=args.verify_ledger,
             config=cfg,
@@ -2742,6 +3134,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fresh = check_index_fresh(
             root,
             spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
             ledger_paths=args.ledger_path,
             verify_ledger=args.verify_ledger,
             config=cfg,
@@ -2793,6 +3186,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             root,
             args.context_for,
             spec_dir=eff_spec_dir,
+            hazards_dir=args.hazards_dir,
             ledger_paths=args.ledger_path,
             verify_ledger=args.verify_ledger,
             include_bodies=args.include_bodies,

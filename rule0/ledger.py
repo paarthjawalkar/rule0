@@ -913,6 +913,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--verify-locks", action="store_true", help="Verify locked_checkpoints.json and vault")
     parser.add_argument("--vault-root", type=str, default=None, help="Vault root directory for locked checkpoints")
     parser.add_argument("--require-vault", action="store_true", help="Fail closed if vault files are missing")
+    parser.add_argument(
+        "--check-split-audit",
+        action="store_true",
+        help="Verify promoted runs carry valid tamper-sealed split_audit blocks",
+    )
+    parser.add_argument(
+        "--legacy-run-id",
+        action="append",
+        default=[],
+        help="Grandfathered legacy run_id for --check-split-audit (repeatable)",
+    )
+    parser.add_argument(
+        "--check-jumps",
+        action="store_true",
+        help="Emit advisory warnings for suspicious single-step metric jumps",
+    )
+    parser.add_argument(
+        "--jump-threshold-pp",
+        type=float,
+        default=20.0,
+        help="Percentage-point threshold for --check-jumps (default: 20.0)",
+    )
     args = parser.parse_args(argv)
 
     ledger_path = Path(args.ledger).resolve()
@@ -937,6 +959,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(res, indent=2))
         if not res["ok"]:
             exit_code = 1
+    if args.check_split_audit:
+        viols = audit_ledger_split_provenance(ledger_path, legacy_run_ids=args.legacy_run_id)
+        print(json.dumps({"ok": not viols, "violations": viols}, indent=2))
+        if viols:
+            exit_code = 1
+    if args.check_jumps:
+        advisories = detect_suspicious_metric_jumps(ledger_path, jump_threshold_pp=args.jump_threshold_pp)
+        print(json.dumps({"advisory_count": len(advisories), "advisories": advisories}, indent=2))
     return exit_code
 
 

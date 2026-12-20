@@ -373,6 +373,67 @@ class TestConfig(unittest.TestCase):
                 with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {raw_bad}"):
                     load_config(root, require_config=True)
 
+    def test_test_audit_section_parsing_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / ".agents" / "rule0.json"
+            cfg_path.parent.mkdir(parents=True)
+
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "test_audit": {
+                            "test_dirs": ["tests", "integration_tests"],
+                            "max_total_seconds": 15.0,
+                            "max_test_seconds": 2.0,
+                            "top_n": 5,
+                            "check_sleep_calls": False,
+                            "max_sleep_seconds": 0.5,
+                            "max_subprocesses_per_test": 8,
+                            "junit_xml_paths": ["reports/junit.xml"],
+                            "baseline_path": "reports/timing_baseline.json",
+                            "max_regression_pct": 20.0,
+                            "min_regression_delta_seconds": 0.3,
+                            "exempt_tests": ["tests.test_slow.TestSlow.test_big"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tcfg = load_config(root, require_config=True).test_audit
+            self.assertEqual(tcfg.test_dirs, ("tests", "integration_tests"))
+            self.assertEqual(tcfg.max_total_seconds, 15.0)
+            self.assertEqual(tcfg.max_test_seconds, 2.0)
+            self.assertEqual(tcfg.top_n, 5)
+            self.assertFalse(tcfg.check_sleep_calls)
+            self.assertEqual(tcfg.max_subprocesses_per_test, 8)
+            self.assertEqual(tcfg.junit_xml_paths, ("reports/junit.xml",))
+            self.assertEqual(tcfg.baseline_path, "reports/timing_baseline.json")
+
+            for bad in (
+                {"schema_version": "1.0", "test_audit": {"unknown_key": 1}},
+                {"schema_version": "1.0", "test_audit": {"max_total_seconds": -1}},
+                {"schema_version": "1.0", "test_audit": {"max_total_seconds": True}},
+                {"schema_version": "1.0", "test_audit": {"max_test_seconds": 0}},
+                {"schema_version": "1.0", "test_audit": {"top_n": 0}},
+                {"schema_version": "1.0", "test_audit": {"max_subprocesses_per_test": False}},
+                {"schema_version": "1.0", "test_audit": {"max_regression_pct": -5}},
+                {"schema_version": "1.0", "worktree": {"default_branch": "origin/"}},
+                {"schema_version": "1.0", "worktree": {"default_branch": "refs/heads/"}},
+                {"schema_version": "1.0", "spec": {"hazards_dir": ""}},
+                {"schema_version": "1.0", "spec": {"hazards_dir": 123}},
+            ):
+                cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad!r}"):
+                    load_config(root, require_config=True)
+
+            cfg_path.write_text(
+                json.dumps({"schema_version": "1.0", "spec": {"hazards_dir": "spec/hazards"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(load_config(root, require_config=True).spec.hazards_dir, "spec/hazards")
+
 
 if __name__ == "__main__":
     unittest.main()

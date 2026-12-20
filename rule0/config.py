@@ -243,6 +243,26 @@ class SpecConfig:
     module_coverage_ignore_globs: Tuple[str, ...] = DEFAULT_MODULE_COVERAGE_IGNORE_GLOBS
     require_spec_touch_on_new_module: bool = False
     source_extensions: Tuple[str, ...] = DEFAULT_SPEC_SOURCE_EXTENSIONS
+    hazards_dir: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class TestAuditConfig:
+    """Declarative unit-test timing budget, regression ratchet, and static inefficiency settings."""
+
+    test_dirs: Tuple[str, ...] = ("tests",)
+    unittest_pattern: str = "test_*.py"
+    max_total_seconds: Optional[float] = None
+    max_test_seconds: Optional[float] = None
+    top_n: int = 10
+    check_sleep_calls: bool = True
+    max_sleep_seconds: float = 0.2
+    max_subprocesses_per_test: int = 12
+    junit_xml_paths: Tuple[str, ...] = ()
+    baseline_path: Optional[str] = None
+    max_regression_pct: float = 25.0
+    min_regression_delta_seconds: float = 0.25
+    exempt_tests: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -259,6 +279,7 @@ class ProjectConfig:
     worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
     ledger: LedgerConfig = field(default_factory=LedgerConfig)
     spec: SpecConfig = field(default_factory=SpecConfig)
+    test_audit: TestAuditConfig = field(default_factory=TestAuditConfig)
     config_path: Optional[Path] = None
 
 
@@ -274,6 +295,7 @@ _KNOWN_TOP_KEYS = frozenset(
         "worktree",
         "ledger",
         "spec",
+        "test_audit",
     }
 )
 _KNOWN_RULE0_KEYS = frozenset(
@@ -378,6 +400,24 @@ _KNOWN_SPEC_KEYS = frozenset(
         "module_coverage_ignore_globs",
         "require_spec_touch_on_new_module",
         "source_extensions",
+        "hazards_dir",
+    }
+)
+_KNOWN_TEST_AUDIT_KEYS = frozenset(
+    {
+        "test_dirs",
+        "unittest_pattern",
+        "max_total_seconds",
+        "max_test_seconds",
+        "top_n",
+        "check_sleep_calls",
+        "max_sleep_seconds",
+        "max_subprocesses_per_test",
+        "junit_xml_paths",
+        "baseline_path",
+        "max_regression_pct",
+        "min_regression_delta_seconds",
+        "exempt_tests",
     }
 )
 
@@ -747,6 +787,15 @@ def _parse_worktree_section(raw: Mapping[str, Any]) -> WorktreeConfig:
     remote_marker = raw.get("remote_sandbox_env_marker")
     if remote_marker is not None:
         remote_marker = _require_str(remote_marker, "worktree.remote_sandbox_env_marker")
+    default_branch: Optional[str] = None
+    if raw.get("default_branch") is not None:
+        raw_br = _require_str(raw["default_branch"], "worktree.default_branch")
+        clean_br = raw_br.removeprefix("origin/").removeprefix("refs/heads/").strip()
+        if not clean_br:
+            raise ConfigError(
+                f"Config field 'worktree.default_branch' must contain a non-empty branch name, got {raw_br!r}"
+            )
+        default_branch = clean_br
     return WorktreeConfig(
         protected_branches=_require_str_tuple(raw["protected_branches"], "worktree.protected_branches")
         if "protected_branches" in raw
@@ -790,9 +839,7 @@ def _parse_worktree_section(raw: Mapping[str, Any]) -> WorktreeConfig:
         auto_sync_fresh_worktree=_require_bool(raw["auto_sync_fresh_worktree"], "worktree.auto_sync_fresh_worktree")
         if "auto_sync_fresh_worktree" in raw
         else defaults.auto_sync_fresh_worktree,
-        default_branch=_require_str(raw["default_branch"], "worktree.default_branch")
-        if raw.get("default_branch") is not None
-        else None,
+        default_branch=default_branch,
     )
 
 
@@ -849,6 +896,9 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
 def _parse_spec_section(raw: Mapping[str, Any]) -> SpecConfig:
     _reject_unknown_keys(raw, _KNOWN_SPEC_KEYS, "spec")
     defaults = SpecConfig()
+    hazards_dir: Optional[str] = None
+    if raw.get("hazards_dir") is not None:
+        hazards_dir = _require_str(raw["hazards_dir"], "spec.hazards_dir")
     return SpecConfig(
         spec_dir=_require_str(raw["spec_dir"], "spec.spec_dir")
         if "spec_dir" in raw
@@ -880,6 +930,82 @@ def _parse_spec_section(raw: Mapping[str, Any]) -> SpecConfig:
         source_extensions=_parse_source_extensions(raw["source_extensions"])
         if "source_extensions" in raw
         else defaults.source_extensions,
+        hazards_dir=hazards_dir,
+    )
+
+
+def _parse_test_audit_section(raw: Mapping[str, Any]) -> TestAuditConfig:
+    _reject_unknown_keys(raw, _KNOWN_TEST_AUDIT_KEYS, "test_audit")
+    defaults = TestAuditConfig()
+
+    def _opt_pos_float(key: str) -> Optional[float]:
+        if key not in raw or raw[key] is None:
+            return None
+        val = raw[key]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(float(val))
+            or float(val) <= 0.0
+        ):
+            raise ConfigError(
+                f"Config field 'test_audit.{key}' must be a finite number > 0 (or null), got {val!r}"
+            )
+        return float(val)
+
+    def _non_neg_float(key: str, default: float) -> float:
+        if key not in raw:
+            return default
+        val = raw[key]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(float(val))
+            or float(val) < 0.0
+        ):
+            raise ConfigError(
+                f"Config field 'test_audit.{key}' must be a finite number >= 0, got {val!r}"
+            )
+        return float(val)
+
+    def _pos_int(key: str, default: int) -> int:
+        if key not in raw:
+            return default
+        val = raw[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ConfigError(f"Config field 'test_audit.{key}' must be an integer >= 1, got {val!r}")
+        return int(val)
+
+    baseline_path: Optional[str] = None
+    if "baseline_path" in raw and raw["baseline_path"] is not None:
+        baseline_path = _require_str(raw["baseline_path"], "test_audit.baseline_path")
+
+    return TestAuditConfig(
+        test_dirs=_require_str_tuple(raw["test_dirs"], "test_audit.test_dirs")
+        if "test_dirs" in raw
+        else defaults.test_dirs,
+        unittest_pattern=_require_str(raw["unittest_pattern"], "test_audit.unittest_pattern")
+        if "unittest_pattern" in raw
+        else defaults.unittest_pattern,
+        max_total_seconds=_opt_pos_float("max_total_seconds"),
+        max_test_seconds=_opt_pos_float("max_test_seconds"),
+        top_n=_pos_int("top_n", defaults.top_n),
+        check_sleep_calls=_require_bool(raw["check_sleep_calls"], "test_audit.check_sleep_calls")
+        if "check_sleep_calls" in raw
+        else defaults.check_sleep_calls,
+        max_sleep_seconds=_non_neg_float("max_sleep_seconds", defaults.max_sleep_seconds),
+        max_subprocesses_per_test=_pos_int("max_subprocesses_per_test", defaults.max_subprocesses_per_test),
+        junit_xml_paths=_require_str_tuple(raw["junit_xml_paths"], "test_audit.junit_xml_paths")
+        if "junit_xml_paths" in raw
+        else defaults.junit_xml_paths,
+        baseline_path=baseline_path,
+        max_regression_pct=_non_neg_float("max_regression_pct", defaults.max_regression_pct),
+        min_regression_delta_seconds=_non_neg_float(
+            "min_regression_delta_seconds", defaults.min_regression_delta_seconds
+        ),
+        exempt_tests=_require_str_tuple(raw["exempt_tests"], "test_audit.exempt_tests")
+        if "exempt_tests" in raw
+        else defaults.exempt_tests,
     )
 
 
@@ -966,6 +1092,11 @@ def load_config(
         if "spec" in doc
         else SpecConfig()
     )
+    test_audit_cfg = (
+        _parse_test_audit_section(_require_mapping(doc["test_audit"], "test_audit"))
+        if "test_audit" in doc
+        else TestAuditConfig()
+    )
 
     return ProjectConfig(
         schema_version=schema_version,
@@ -978,5 +1109,6 @@ def load_config(
         worktree=worktree_cfg,
         ledger=ledger_cfg,
         spec=spec_cfg,
+        test_audit=test_audit_cfg,
         config_path=resolved_path,
     )

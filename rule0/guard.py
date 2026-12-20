@@ -33,7 +33,13 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
-from rule0.config import ConfigError, DEFAULT_FORBIDDEN_RUNTIME_PREFIXES, ProjectConfig, load_config
+from rule0.config import (
+    ConfigError,
+    DEFAULT_FORBIDDEN_RUNTIME_PREFIXES,
+    DEFAULT_SKIP_DIRS,
+    ProjectConfig,
+    load_config,
+)
 
 _RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
 _ABS_PATH_RE = re.compile(r"(?i)(?:(?<![A-Za-z0-9_])[A-Z]:\\|/Users/|/home/)")  # rule0-ok: rule0 absolute-path detector regex
@@ -274,9 +280,14 @@ def scan_python_file(
     *,
     in_strict_src: bool,
     cfg: ProjectConfig,
+    source_override: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Scan a single Python source file for Rule 0 AST findings."""
-    text = py_path.read_text(encoding="utf-8-sig", errors="replace")
+    text = (
+        source_override
+        if source_override is not None
+        else py_path.read_text(encoding="utf-8-sig", errors="replace")
+    )
     lines = text.splitlines()
     tree = ast.parse(text, filename=rel_posix)
 
@@ -476,12 +487,27 @@ def check_bundle_airgap(
     return violations
 
 
-def _check_dockerignore_airgap(root: Path, forbidden_prefixes: Sequence[str]) -> List[str]:
-    if not (root / "Dockerfile").is_file():
+def _check_dockerignore_airgap(
+    root: Path,
+    forbidden_prefixes: Sequence[str],
+    skip_dirs: Optional[Set[str]] = None,
+) -> List[str]:
+    eff_skip = set(DEFAULT_SKIP_DIRS) if skip_dirs is None else set(skip_dirs)
+    dockerfiles: List[str] = []
+    for cur_root, dirs, files in os.walk(root):
+        cur_dir = Path(cur_root)
+        dirs[:] = sorted(d for d in dirs if d not in eff_skip and not _is_link_or_junction(cur_dir / d))
+        for fname in sorted(files):
+            if fname == "Dockerfile" or fname.startswith("Dockerfile."):
+                dockerfiles.append((cur_dir / fname).relative_to(root).as_posix())
+    if not dockerfiles:
         return []
     di_path = root / ".dockerignore"
     if not di_path.is_file():
-        return ["[DockerignoreAirgap] Dockerfile present without .dockerignore excluding .rule0 and .agents"]
+        sample = ", ".join(dockerfiles[:3])
+        return [
+            f"[DockerignoreAirgap] Dockerfile(s) ({sample}) present without .dockerignore excluding .rule0 and .agents"
+        ]
     entries = {
         ln.strip().rstrip("/")
         for ln in di_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -962,6 +988,29 @@ def build_adoption_advice(
                 }
             )
 
+    # 8. Unit-test timing bloat & inefficiency audit
+    if cfg.test_audit.max_total_seconds is None and cfg.test_audit.max_test_seconds is None:
+        test_file_count = 0
+        for rel_td in cfg.test_audit.test_dirs:
+            td_path = (root / rel_td).resolve()
+            if not td_path.is_dir():
+                continue
+            for cur_root, dirs, files in os.walk(td_path):
+                cur_dir = Path(cur_root)
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not _is_link_or_junction(cur_dir / d))
+                for fname in files:
+                    if fname.startswith("test_") or fname.endswith(("_test.py", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", "_test.go")):
+                        test_file_count += 1
+        if test_file_count >= 5:
+            recommendations.append(
+                {
+                    "id": "test_timing_audit",
+                    "level": 1,
+                    "reason": f"{test_file_count} test files detected without configured `test_audit` timing budgets.",
+                    "suggestion": "Add `test_audit` (`max_total_seconds`, `max_test_seconds`, or `baseline_path`) to `.agents/rule0.json` and run `rule0-test-audit` (`--run-unittest` or polyglot `--junit-xml`) with `--check-static` in CI.",
+                }
+            )
+
     return {
         "repo_root": str(root),
         "recommendation_count": len(recommendations),
@@ -1015,7 +1064,7 @@ def audit_repo_rule0_invariants(
     violations: List[str] = []
 
     if r0.check_dockerignore_airgap:
-        violations.extend(_check_dockerignore_airgap(root, r0.forbidden_runtime_prefixes))
+        violations.extend(_check_dockerignore_airgap(root, r0.forbidden_runtime_prefixes, skip_dirs=skip_dirs))
 
     for am in iter_agents_md_files(root, skip_dirs):
         sz = am.stat().st_size
@@ -1060,17 +1109,19 @@ def audit_repo_rule0_invariants(
 
         violations.extend(audit_spec_module_coverage(root, config=cfg))
 
-    if cfg.ledger.require_split_audit_for_promoted:
+    ledger_files = _discover_ledger_files(root, cfg)
+    if ledger_files:
         from rule0.ledger import audit_ledger_prf1, audit_ledger_split_provenance
 
-        for lp in _discover_ledger_files(root, cfg):
+        for lp in ledger_files:
             try:
-                violations.extend(
-                    audit_ledger_split_provenance(
-                        lp,
-                        legacy_run_ids=cfg.ledger.split_audit_legacy_run_ids,
+                if cfg.ledger.require_split_audit_for_promoted:
+                    violations.extend(
+                        audit_ledger_split_provenance(
+                            lp,
+                            legacy_run_ids=cfg.ledger.split_audit_legacy_run_ids,
+                        )
                     )
-                )
                 violations.extend(audit_ledger_prf1(lp))
             except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                 violations.append(
@@ -1192,12 +1243,19 @@ def _collect_diff_added_python_lines(
     base_ref: Optional[str] = None,
     *,
     resolved_base: Optional[str] = None,
+    staged: bool = False,
 ) -> Dict[str, Set[int]]:
-    eff_base = resolved_base if resolved_base is not None else _resolve_diff_base_ref(root, base_ref=base_ref)
-    if eff_base is None:
-        return {}
+    if staged:
+        diff_cmd = ["git", "-C", str(root), "diff", "--cached", "--unified=0", "--", "*.py"]
+        diff_label = "staged index"
+    else:
+        eff_base = resolved_base if resolved_base is not None else _resolve_diff_base_ref(root, base_ref=base_ref)
+        if eff_base is None:
+            return {}
+        diff_cmd = ["git", "-C", str(root), "diff", "--unified=0", eff_base, "--", "*.py"]
+        diff_label = eff_base
     proc = subprocess.run(
-        ["git", "-C", str(root), "diff", "--unified=0", eff_base, "--", "*.py"],
+        diff_cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1205,7 +1263,7 @@ def _collect_diff_added_python_lines(
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed against {eff_base}: {proc.stderr.strip()}")
+        raise RuntimeError(f"git diff failed against {diff_label}: {proc.stderr.strip()}")
 
     added_map: Dict[str, Set[int]] = {}
     cur_file: Optional[str] = None
@@ -1264,6 +1322,7 @@ def _audit_diff_new_module_spec_touch(
     cfg: ProjectConfig,
     *,
     eff_base: Optional[str],
+    staged: bool = False,
 ) -> List[str]:
     """Fail closed when a diff adds a new `strict_src_dirs` module without updating `spec/`."""
     from rule0.spec import SpecGuardError, match_module_glob, resolve_inside_root
@@ -1274,10 +1333,10 @@ def _audit_diff_new_module_spec_touch(
         return [f"[Diff SpecDrift] {exc}"]
     spec_rel = spec_path.relative_to(root).as_posix()
 
-    if eff_base is not None:
-        added_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=A", eff_base]
-    else:
+    if staged or eff_base is None:
         added_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=A"]
+    else:
+        added_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=A", eff_base]
     added_proc = subprocess.run(
         added_cmd,
         capture_output=True,
@@ -1289,22 +1348,25 @@ def _audit_diff_new_module_spec_touch(
     if added_proc.returncode != 0:
         raise RuntimeError(f"git diff (added files) failed: {added_proc.stderr.strip()}")
 
-    untracked_proc = subprocess.run(
-        ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if untracked_proc.returncode != 0:
-        raise RuntimeError(f"git ls-files (untracked files) failed: {untracked_proc.stderr.strip()}")
+    untracked_lines: Sequence[str] = ()
+    if not staged:
+        untracked_proc = subprocess.run(
+            ["git", "-C", str(root), "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if untracked_proc.returncode != 0:
+            raise RuntimeError(f"git ls-files (untracked files) failed: {untracked_proc.stderr.strip()}")
+        untracked_lines = untracked_proc.stdout.splitlines()
 
     skip_dirs = set(cfg.rule0.skip_dirs)
     ignore_globs = cfg.spec.module_coverage_ignore_globs
     source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
     new_strict_modules: Set[str] = set()
-    for raw_line in (*added_proc.stdout.splitlines(), *untracked_proc.stdout.splitlines()):
+    for raw_line in (*added_proc.stdout.splitlines(), *untracked_lines):
         rel = raw_line.strip().replace("\\", "/")
         if not rel:
             continue
@@ -1326,7 +1388,7 @@ def _audit_diff_new_module_spec_touch(
     if not new_strict_modules:
         return []
 
-    if eff_base is not None:
+    if staged or eff_base is None:
         spec_cmd = [
             "git",
             "-C",
@@ -1334,9 +1396,9 @@ def _audit_diff_new_module_spec_touch(
             "-c",
             "core.quotepath=false",
             "diff",
+            "--cached",
             "--name-only",
             "--diff-filter=ACMR",
-            eff_base,
             "--",
             spec_rel,
         ]
@@ -1348,9 +1410,9 @@ def _audit_diff_new_module_spec_touch(
             "-c",
             "core.quotepath=false",
             "diff",
-            "--cached",
             "--name-only",
             "--diff-filter=ACMR",
+            eff_base,
             "--",
             spec_rel,
         ]
@@ -1365,31 +1427,34 @@ def _audit_diff_new_module_spec_touch(
     if spec_proc.returncode != 0:
         raise RuntimeError(f"git diff (spec files) failed: {spec_proc.stderr.strip()}")
 
-    spec_untracked_proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "core.quotepath=false",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--",
-            spec_rel,
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if spec_untracked_proc.returncode != 0:
-        raise RuntimeError(f"git ls-files (untracked spec files) failed: {spec_untracked_proc.stderr.strip()}")
+    spec_untracked_lines: Sequence[str] = ()
+    if not staged:
+        spec_untracked_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                spec_rel,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if spec_untracked_proc.returncode != 0:
+            raise RuntimeError(f"git ls-files (untracked spec files) failed: {spec_untracked_proc.stderr.strip()}")
+        spec_untracked_lines = spec_untracked_proc.stdout.splitlines()
 
     spec_touched = {
         ln.strip().replace("\\", "/").lstrip("./")
-        for ln in (*spec_proc.stdout.splitlines(), *spec_untracked_proc.stdout.splitlines())
+        for ln in (*spec_proc.stdout.splitlines(), *spec_untracked_lines)
         if ln.strip()
     }
     graph_rel = f"{spec_rel}/architecture/system_graph.json"
@@ -1399,6 +1464,7 @@ def _audit_diff_new_module_spec_touch(
         f"{spec_rel}/contracts/",
         f"{spec_rel}/decisions/",
         f"{spec_rel}/schemas/",
+        f"{spec_rel}/hazards/",
     )
     has_layer_touch = any(p.startswith(layer_prefixes) for p in spec_touched)
     if has_graph_touch and has_layer_touch:
@@ -1407,7 +1473,7 @@ def _audit_diff_new_module_spec_touch(
     mods_str = ", ".join(sorted(new_strict_modules))
     layers_desc = (
         f"{spec_rel}/capabilities/, {spec_rel}/contracts/, "
-        f"{spec_rel}/decisions/, or {spec_rel}/schemas/"
+        f"{spec_rel}/decisions/, {spec_rel}/schemas/, or {spec_rel}/hazards/"
     )
     if not has_graph_touch and not has_layer_touch:
         return [
@@ -1427,8 +1493,9 @@ def audit_diff_rule0_invariants(
     *,
     base_ref: Optional[str] = None,
     config: Optional[ProjectConfig] = None,
+    staged: bool = False,
 ) -> List[str]:
-    """Audit Python files touched in the active diff (or untracked under ``scan_dirs``)."""
+    """Audit Python files touched in the active diff (or staged index when ``staged=True``)."""
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
     r0 = cfg.rule0
@@ -1437,32 +1504,53 @@ def audit_diff_rule0_invariants(
             f"rule0 diff guard requires Python >= {r0.min_python_version[0]}.{r0.min_python_version[1]}; "
             f"running {sys.version_info[0]}.{sys.version_info[1]}."
         )
-    eff_base = _resolve_diff_base_ref(root, base_ref=base_ref)
-    added_map = _collect_diff_added_python_lines(root, base_ref=base_ref, resolved_base=eff_base)
-
-    untracked_globs = [f"{d.rstrip('/')}/*.py" for d in r0.scan_dirs] + [
-        f"{d.rstrip('/')}/**/*.py" for d in r0.scan_dirs
-    ]
-    st = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", *untracked_globs],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    untracked = {ln.strip() for ln in st.stdout.splitlines() if ln.strip()}
+    if staged:
+        eff_base = None
+        added_map = _collect_diff_added_python_lines(root, staged=True)
+        untracked: Set[str] = set()
+    else:
+        eff_base = _resolve_diff_base_ref(root, base_ref=base_ref)
+        added_map = _collect_diff_added_python_lines(root, base_ref=base_ref, resolved_base=eff_base)
+        untracked_globs = [f"{d.rstrip('/')}/*.py" for d in r0.scan_dirs] + [
+            f"{d.rstrip('/')}/**/*.py" for d in r0.scan_dirs
+        ]
+        st = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", *untracked_globs],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        untracked = {ln.strip() for ln in st.stdout.splitlines() if ln.strip()}
     touched_files = sorted(set(added_map.keys()) | untracked)
 
     violations: List[str] = []
     for rel in touched_files:
         fp = (root / rel).resolve()
-        if not fp.is_file() or fp.suffix != ".py":
+        if fp.suffix != ".py":
+            continue
+        if not staged and not fp.is_file():
             continue
         if not _is_under_any_dir(fp, root, r0.scan_dirs):
             continue
         in_strict_src = _is_under_any_dir(fp, root, r0.strict_src_dirs)
         added_lns = added_map.get(rel)
+        source_override: Optional[str] = None
+        if staged:
+            blob = subprocess.run(
+                ["git", "-C", str(root), "show", f":{rel}"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8-sig",
+                errors="replace",
+                check=False,
+            )
+            if blob.returncode != 0:
+                if not added_lns:
+                    continue
+                raise RuntimeError(f"git show :{rel} failed: {blob.stderr.strip()}")
+            source_override = blob.stdout
         try:
-            res = scan_python_file(fp, rel, in_strict_src=in_strict_src, cfg=cfg)
+            res = scan_python_file(fp, rel, in_strict_src=in_strict_src, cfg=cfg, source_override=source_override)
         except SyntaxError as exc:
             violations.append(f"[SyntaxError] {rel}:{exc.lineno}: {exc.msg}")
             continue
@@ -1504,7 +1592,7 @@ def audit_diff_rule0_invariants(
                     )
 
     if cfg.spec.require_spec_touch_on_new_module:
-        violations.extend(_audit_diff_new_module_spec_touch(root, cfg, eff_base=eff_base))
+        violations.extend(_audit_diff_new_module_spec_touch(root, cfg, eff_base=eff_base, staged=staged))
 
     if r0.extra_checks_module:
         try:
@@ -1743,15 +1831,67 @@ def _resolve_git_branch(worktree_dir: Path) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def _branch_not_yet_landed_on_main(worktree_dir: Path, branch_name: str) -> bool:
+def _resolve_upstream_default_ref(
+    worktree_dir: Path,
+    default_branch: Optional[str] = None,
+) -> str:
+    candidates: List[str] = []
+    if default_branch and default_branch.strip():
+        clean = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
+        if clean:
+            candidates.append(f"origin/{clean}")
+    try:
+        sym = subprocess.run(
+            ["git", "-C", str(worktree_dir), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        if sym.returncode == 0 and sym.stdout.strip().startswith("origin/"):
+            ref = sym.stdout.strip()
+            if ref not in candidates:
+                candidates.append(ref)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # rule0-ok: fall back to configured/conventional upstream refs on hook timeout
+    for fallback in ("origin/main", "origin/master"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for cand in candidates:
+        try:
+            chk = subprocess.run(
+                ["git", "-C", str(worktree_dir), "rev-parse", "--verify", cand],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5.0,
+            )
+            if chk.returncode == 0:
+                return cand
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return candidates[0]
+
+
+def _branch_not_yet_landed_on_main(
+    worktree_dir: Path,
+    branch_name: str,
+    *,
+    default_branch: Optional[str] = None,
+) -> bool:
     if not worktree_dir.exists():
         return True
-    proc = subprocess.run(
-        ["git", "-C", str(worktree_dir), "merge-base", "--is-ancestor", "HEAD", "origin/main"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    upstream_ref = _resolve_upstream_default_ref(worktree_dir, default_branch=default_branch)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(worktree_dir), "merge-base", "--is-ancestor", "HEAD", upstream_ref],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return bool(branch_name)
     if proc.returncode == 0:
         return False
     return bool(branch_name)
@@ -1802,6 +1942,7 @@ def check_pr_integration_command_guard(
     *,
     enforce_pr_integration: bool = True,
     enforce_dependabot_gate: bool = True,
+    default_branch: Optional[str] = None,
 ) -> Optional[str]:
     """Enforce mechanical `--no-ff` integration train & Dependabot-first PR close invariants."""
     if not enforce_pr_integration and not enforce_dependabot_gate:
@@ -1907,10 +2048,13 @@ def check_pr_integration_command_guard(
             elif enforce_dependabot_gate and pr_subcmd == "close":
                 close_target = _extract_first_positional(pr_args, _GH_PR_CLOSE_VALUE_FLAGS)
                 if _CONSOLIDATION_BRANCH_RE.search(eff_br) and close_target != eff_br:
-                    if base_dir in created_inline or _branch_not_yet_landed_on_main(base_dir, eff_br):
+                    if base_dir in created_inline or _branch_not_yet_landed_on_main(
+                        base_dir, eff_br, default_branch=default_branch
+                    ):
+                        upstream_ref = _resolve_upstream_default_ref(base_dir, default_branch=default_branch)
                         return (
                             f"[Dependabot Consolidation Gate] Do not run `gh pr close` while `{eff_br}` "
-                            "has not yet landed on `origin/main`. Merge into `main` first so Dependabot "
+                            f"has not yet landed on `{upstream_ref}`. Merge into the default branch first so Dependabot "
                             "auto-closes superseded PRs without muting future version alerts."
                         )
     return None
@@ -1966,12 +2110,20 @@ def classify_release_cmd(
                     if _is_git_repo_root(seg_dir):
                         audit_root = seg_dir
                         locked_root = True
-            elif subcmd == "rebase" and any("main" in a for a in sub_args):
-                is_mutating = True
-                force_full = True
-                if _is_git_repo_root(seg_dir):
-                    audit_root = seg_dir
-                    locked_root = True
+            elif subcmd == "rebase":
+                rebase_targets = {"main", "master"}
+                if cfg.worktree.default_branch:
+                    clean_default = (
+                        cfg.worktree.default_branch.removeprefix("origin/").removeprefix("refs/heads/").strip()
+                    )
+                    if clean_default:
+                        rebase_targets.add(clean_default)
+                if any(any(t in a for t in rebase_targets) for a in sub_args):
+                    is_mutating = True
+                    force_full = True
+                    if _is_git_repo_root(seg_dir):
+                        audit_root = seg_dir
+                        locked_root = True
         elif exe == "gh":
             if "pr" in tokens and "merge" in tokens:
                 is_mutating = True
@@ -2138,6 +2290,7 @@ def handle_hook_payload(
             cmd_worktree,
             enforce_pr_integration=cfg.rule0.enforce_pr_integration_guard,
             enforce_dependabot_gate=cfg.rule0.enforce_dependabot_gate,
+            default_branch=cfg.worktree.default_branch,
         )
         if integration_violation:
             return {"decision": "deny", "reason": integration_violation}
@@ -2244,6 +2397,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="rule0 AST/Diff Guard & Lifecycle Hook")
     parser.add_argument("--check", action="store_true", help="Run structural Rule 0 checks (non-zero on violations)")
     parser.add_argument("--check-diff", action="store_true", help="Run diff-level Rule 0 AST guard")
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Diff staged index changes (`git diff --cached`) instead of working tree for --check-diff",
+    )
     parser.add_argument("--base-ref", type=str, default=None, help="Explicit git base ref for --check-diff")
     parser.add_argument("--no-cache", action="store_true", help="Bypass rule0_ast_cache.json for cold sweep")
     parser.add_argument("--stamp-diff", action="store_true", help="Stamp current diff SHA-256 as audited")
@@ -2273,6 +2431,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if not cli_mode:
+        if sys.stdin.isatty():
+            parser.print_help()
+            return 0
         raw_stdin = sys.stdin.read()
         if not raw_stdin.strip():
             return 0
@@ -2304,7 +2465,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"OK: 0 Rule 0 structural violations in {root}")
 
     if args.check_diff:
-        diff_violations = audit_diff_rule0_invariants(root, base_ref=args.base_ref, config=cfg)
+        if args.staged and args.base_ref:
+            print("ERROR: --staged and --base-ref are mutually exclusive.", file=sys.stderr)
+            return 2
+        diff_violations = audit_diff_rule0_invariants(
+            root, base_ref=args.base_ref, config=cfg, staged=args.staged
+        )
         if diff_violations:
             for v in diff_violations:
                 print(f"DIFF VIOLATION: {v}")

@@ -1,11 +1,11 @@
 # Domain Probes for `rule0` (`LOOKING_FOR_TROUBLE.md`)
 
-> Semantic, behavioral, and operational audit checklist for `rule0` itself. Statically checkable invariants (version parity, repo-wide pins, `rule0_config.schema.json` parity, CI workflow parity & `${{ inputs.* }}` injection, README layout parity, `DOMAIN_PROBES.md` presence) are enforced automatically by `scripts/rule0_self_checks.py` — do **not** duplicate them here.
+> Semantic, behavioral, and operational audit checklist for `rule0` itself. Statically checkable invariants (version parity, repo-wide pins, `rule0_config.schema.json` parity, CI workflow parity & `${{ inputs.* }}` injection, README layout parity, `DOMAIN_PROBES.md` presence, CLI `pyproject.toml` registration, `sys.path` bootstrap, CLI `argparse`/`--help` compliance (`[SelfCheckCLIHelp]`), and default-branch fallback chains (`[SelfCheckDefaultBranch]`)) are enforced automatically by `scripts/rule0_self_checks.py` — do **not** duplicate them here.
 
 ## Probe 1 — CLI-to-Backend Wiring & Dead Promises
 - **Failure class:** Features implemented in a backend/helper or advertised in docstrings that are not wired through CLI parsers/resolvers or return hardcoded empty placeholders.
 - **Origin:** Cold-context audit at `vX.Y.Z` (e.g., `GitHubTrackerBackend(hydrate_blocked_by=False)` not exposed in `resolve_tracker()`/`build_parser()`, `mark_integrated()` returning `"newly_unblocked_on_train": []`, docstring listing unimplemented `reconcile-merged`).
-- **Read-only check & sibling surfaces:** Compare module docstrings, `build_parser()` flags, and backend constructor kwargs across `rule0/queue.py`, `rule0/train.py`, `rule0/guard.py`, `rule0/spec.py`, `rule0/ledger.py`, `rule0/worktree.py`, and `examples/trackers/*.py`.
+- **Read-only check & sibling surfaces:** Compare module docstrings, `build_parser()` flags, and backend constructor kwargs across `rule0/bootstrap.py`, `rule0/queue.py`, `rule0/train.py`, `rule0/guard.py`, `rule0/spec.py`, `rule0/ledger.py`, `rule0/worktree.py`, and `examples/trackers/*.py`.
 - **Fail criterion:** Any advertised subcommand, flag, or backend capability is unreachable via CLI, silently disabled by default without opt-in, or returns a hardcoded empty/stub result where downstream callers parse it.
 
 ## Probe 2 — Consumer-Repo Safety & Hidden Repository Assumptions
@@ -37,3 +37,9 @@
 - **Origin:** Issue #28 (`hook_python.py`, `src/`-layout imports, `merge-base` diffs, label pagination) and Issue #30 pre-release cold audit (`verify_split_audit_block` allowing omitted `audit_sha256`, `verify_eval_against_locked_checkpoint` / `split_audit.py` skipping `content_sha256`).
 - **Read-only check & sibling surfaces:** Sweep `rule0/hook_python.py`, `rule0/spec.py`, `rule0/guard.py`, `rule0/queue.py`, `rule0/ledger.py`, `rule0/split_audit.py`, `rule0/bootstrap.py`, and `examples/trackers/*.py` for `Path(__file__).parent.parent`, repo-relative-only import resolution, raw `git diff <base_ref>`, unpaginated endpoints, and any read/CLI path touching `audit_sha256` / `content_sha256` without failing closed on missing, `null`, or mismatched hashes.
 - **Fail criterion:** Any path lookup breaks under `.rule0/` mounting, any `forbidden_deps` check misses `src/`/`backend/` absolute imports, any diff guard flags untouched commits from `main`, any list endpoint truncates silently at page 1, or any tamper-seal hash field can be omitted/`null`/altered without failing closed.
+
+## Probe 7 — Unit Test Timing Bloat & Suite Inefficiency
+- **Failure class:** Test suites silently accumulating slow outlier tests, sequential subprocess startup loops, sleep/polling waits, redundant per-test Git/temp-repo setup, or missing timing budgets.
+- **Origin:** Issue #35 (`rule0/test_audit.py` / `rule0-test-audit` and `test_self_checks.py` running CLI `--help` subprocesses sequentially).
+- **Read-only check & sibling surfaces:** Run `python3 rule0/test_audit.py --repo-root . --run-unittest --check-static --fail-on-budget --fail-on-static` and inspect the top-N slowest tests and any `# rule0-ok:` exemptions across `tests/` and `.github/workflows/ci.yml`.
+- **Fail criterion:** Any suite exceeds `test_audit.max_total_seconds`, any unexempted test exceeds `test_audit.max_test_seconds` or regresses past `test_audit.max_regression_pct`, or any test uses unannotated `sleep()`, polling loops, or sequential `sys.executable` subprocess loops.

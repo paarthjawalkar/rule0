@@ -141,7 +141,28 @@
         "enforce_module_coverage": { "type": "boolean", "default": false },
         "enforce_unique_module_ownership": { "type": "boolean", "default": false },
         "module_coverage_ignore_globs": { "type": "array", "items": { "type": "string" }, "default": ["**/__init__.py"] },
-        "require_spec_touch_on_new_module": { "type": "boolean", "default": false }
+        "require_spec_touch_on_new_module": { "type": "boolean", "default": false },
+        "hazards_dir": { "type": ["string", "null"], "default": null }
+      }
+    },
+    "test_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Unit-test timing budgets, JUnit XML inputs, baseline regression ratchet, and static anti-pattern checks.",
+      "properties": {
+        "test_dirs": { "type": "array", "items": { "type": "string" }, "default": ["tests"] },
+        "unittest_pattern": { "type": "string", "default": "test_*.py" },
+        "max_total_seconds": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": null },
+        "max_test_seconds": { "type": ["number", "null"], "exclusiveMinimum": 0, "default": null },
+        "top_n": { "type": "integer", "minimum": 1, "default": 10 },
+        "check_sleep_calls": { "type": "boolean", "default": true },
+        "max_sleep_seconds": { "type": "number", "minimum": 0, "default": 0.2 },
+        "max_subprocesses_per_test": { "type": "integer", "minimum": 1, "default": 12 },
+        "junit_xml_paths": { "type": "array", "items": { "type": "string" }, "default": [] },
+        "baseline_path": { "type": ["string", "null"], "default": null },
+        "max_regression_pct": { "type": "number", "minimum": 0, "default": 25.0 },
+        "min_regression_delta_seconds": { "type": "number", "minimum": 0, "default": 0.25 },
+        "exempt_tests": { "type": "array", "items": { "type": "string" }, "default": [] }
       }
     }
   }

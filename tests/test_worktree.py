@@ -126,6 +126,36 @@ class TestWorktreeCleanup(unittest.TestCase):
             ).stdout
             self.assertTrue(sub_status.startswith(" "), f"Primary submodule was unregistered: {sub_status!r}")
 
+    def test_default_merge_target_honors_config_default_branch(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            bare = base / "remote.git"
+            primary = base / "repo"
+            subprocess.run(["git", "init", "--bare", "-b", "develop", str(bare)], check=True, capture_output=True)
+            _git(base, "clone", str(bare), str(primary))
+            _git(primary, "config", "user.email", "t@e.com")
+            _git(primary, "config", "user.name", "T")
+            (primary / ".agents").mkdir()
+            (primary / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "worktree": {"default_branch": "develop"}}),
+                encoding="utf-8",
+            )
+            (primary / "a.txt").write_text("1\n", encoding="utf-8")
+            _git(primary, "add", "-A")
+            _git(primary, "commit", "-m", "init")
+            _git(primary, "push", "-u", "origin", "develop")
+
+            wt_root = base / "repo_worktrees"
+            wt_root.mkdir()
+            merged_wt = wt_root / "merged-dev"
+            _git(primary, "worktree", "add", str(merged_wt), "-b", "feat/dev-merged", "develop")
+
+            audit = collect_audit(primary, orphan_roots=[wt_root])
+            self.assertEqual(len(audit["safe_merged_clean"]), 1)
+            self.assertEqual(audit["safe_merged_clean"][0]["branch"], "feat/dev-merged")
+
 
 if __name__ == "__main__":
     unittest.main()
