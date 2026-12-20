@@ -29,7 +29,7 @@ Works out of the box with **Antigravity, Claude Code, OpenAI Codex, Devin, Curso
 Paste this prompt into your AI coding agent inside any new or existing ("brownfield") repository (pick Level 1, 2, or 3 — defaults to Level 1 unless you ask for more):
 
 ```markdown
-Attach https://github.com/rwalsh849/rule0.git as a Git submodule at `.rule0` pinned to `v0.13.2`,
+Attach https://github.com/rwalsh849/rule0.git as a Git submodule at `.rule0` pinned to `v0.14.0`,
 then follow `.rule0/skills/adopt-rule0/SKILL.md` at **Level 1** (or specify Level 2 / Level 3):
 1. Discover this repo's layout and generate a minimal `.agents/rule0.json` (only sections needed for
    the chosen level; plus `.agents/skills.json` and, if using Antigravity, `.agents/plugins.json`).
@@ -47,22 +47,22 @@ Stop and present the baseline report and verification output for review before c
 
 ```bash
 git submodule add https://github.com/rwalsh849/rule0.git .rule0
-git -C .rule0 checkout v0.13.2
+git -C .rule0 checkout v0.14.0
 python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json
 sh .rule0/enforcement/git-hooks/install_hooks.sh
 ```
 
 #### Alternative — Install via `pip` / `uvx` (No Submodule)
 
-If your team prefers avoiding Git submodules, install the console scripts (`rule0-guard`, `rule0-spec`, `rule0-ledger`, `rule0-queue`, `rule0-train`, `rule0-worktree`, `rule0-bootstrap`) directly from the pinned tag:
+If your team prefers avoiding Git submodules, install the console scripts (`rule0-guard`, `rule0-spec`, `rule0-ledger`, `rule0-split-audit`, `rule0-queue`, `rule0-train`, `rule0-worktree`, `rule0-bootstrap`) directly from the pinned tag:
 
 ```bash
-pip install "git+https://github.com/rwalsh849/rule0.git@v0.13.2"
+pip install "git+https://github.com/rwalsh849/rule0.git@v0.14.0"
 # or run ephemerally with uvx:
-uvx --from "git+https://github.com/rwalsh849/rule0.git@v0.13.2" rule0-guard --repo-root . --check
+uvx --from "git+https://github.com/rwalsh849/rule0.git@v0.14.0" rule0-guard --repo-root . --check
 ```
 
-*(Note: `pip` / `uvx` installs the pure-stdlib Python CLIs only; Markdown `standards/`, `skills/`, portable Git hooks, and local submodule CI still live in `.rule0/`, though you can call the hosted CI workflow directly via `uses: rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.13.2`.)*
+*(Note: `pip` / `uvx` installs the pure-stdlib Python CLIs only; Markdown `standards/`, `skills/`, portable Git hooks, and local submodule CI still live in `.rule0/`, though you can call the hosted CI workflow directly via `uses: rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.14.0`.)*
 
 See [`HARNESS_INTEGRATION.md`](HARNESS_INTEGRATION.md) for harness-specific wiring (Antigravity, Devin, Codex, Claude Code, Cursor, GitHub Actions CI) and [`examples/`](examples/) for starter `.agents/rule0.json` manifests.
 
@@ -95,7 +95,7 @@ Traditional Spec-Driven Development (SDD) assumes you can write a perfect specif
 
 ## Layout
 
-- `rule0/` — Pure-stdlib Python `>= 3.12` package (`config.py`, `hook_python.py`, `guard.py`, `spec.py`, `ledger.py`, `tracker.py`, `queue.py`, `train.py`, `worktree.py`, `bootstrap.py`).
+- `rule0/` — Pure-stdlib Python `>= 3.12` package (`config.py`, `hook_python.py`, `guard.py`, `spec.py`, `ledger.py`, `split_audit.py`, `tracker.py`, `queue.py`, `train.py`, `worktree.py`, `bootstrap.py`).
 - `spec/` — `rule0`'s own dogfooded 5-layer SDID specification (`architecture/system_graph.json`, `schemas/`, `capabilities/`, `decisions/` including agent-toolkit and public-library principles, `contracts/`, and compiled `SPEC_INDEX.md` / `spec_graph.json`).
 - `standards/` — Harness-agnostic engineering policies (`RULE0.md`, `SDID.md`, `GITHUB_WORKFLOW.md`, `LOOKING_FOR_TROUBLE.md`, `WORK_QUEUE_AND_TRAIN.md`, `EXPERIMENT_LEDGER.md`, `ML_HILL_CLIMBING.md`, `EVAL_AND_OUTPUT_AUDIT.md`, `RELEASE_AND_DEPLOY.md`, `LONG_JOB_MONITORING.md`).
 - `skills/` — Open Agent Skills (`SKILL.md` with YAML frontmatter, written in capability terms for any harness, including `adopt-rule0`, `upgrade-rule0`, `looking-for-trouble`, `rule0-diff-audit`, `session-shutdown-check`, `close-the-worktree`, `pr-integration-train`, `work-queue`, `spec-distill-and-audit`, and `presentation-prep`).

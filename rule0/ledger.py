@@ -18,8 +18,16 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+
+if __package__ in (None, ""):
+    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    if _THIS_ROOT not in sys.path:
+        sys.path.insert(0, _THIS_ROOT)
+
+from rule0.split_audit import verify_eval_groups_disjoint, verify_split_audit_block
 
 logger = logging.getLogger(__name__)
 
@@ -456,6 +464,8 @@ def lock_checkpoint(
     artifact_relpaths: Sequence[str],
     code_relpaths: Sequence[str] = (),
     notes: str = "",
+    train_groups: Optional[Sequence[str]] = None,
+    train_split_manifest_sha256: Optional[str] = None,
     bench_dir: Path,
     ledger_filename: Optional[str] = None,
     repo_root: Path,
@@ -530,6 +540,37 @@ def lock_checkpoint(
         "artifacts": artifact_specs,
         "code_files": code_specs,
     }
+    raw_sa = run_record.get("split_audit")
+    sa_dict: Dict[str, Any] = {}
+    if raw_sa is not None:
+        sa_errors = verify_split_audit_block(raw_sa, require_verified=True, context=f"run {run_id!r} split_audit")
+        if sa_errors:
+            raise ValueError(f"Cannot lock checkpoint {lock_id!r} with invalid/unverified split_audit: {sa_errors[0]}")
+        sa_dict = raw_sa
+    eff_train_groups = train_groups if train_groups is not None else sa_dict.get("train_groups")
+    if eff_train_groups is not None:
+        if isinstance(eff_train_groups, (str, bytes)) or not isinstance(eff_train_groups, (list, tuple, set, frozenset)):
+            raise ValueError(
+                f"train_groups must be a sequence of non-empty strings, got {type(eff_train_groups).__name__}"
+            )
+        cleaned_list: List[str] = []
+        for grp in eff_train_groups:
+            if not isinstance(grp, str) or not grp.strip():
+                raise ValueError(f"train_groups elements must be non-empty strings, got {grp!r}")
+            cleaned_list.append(grp.strip())
+        if cleaned_list:
+            entry["train_groups"] = sorted(set(cleaned_list))
+    eff_manifest_sha = (
+        train_split_manifest_sha256
+        if train_split_manifest_sha256 is not None
+        else sa_dict.get("train_split_manifest_sha256")
+    )
+    if eff_manifest_sha is not None:
+        if not isinstance(eff_manifest_sha, str) or not eff_manifest_sha.strip():
+            raise ValueError(
+                f"train_split_manifest_sha256 must be a non-empty string, got {eff_manifest_sha!r}"
+            )
+        entry["train_split_manifest_sha256"] = eff_manifest_sha.strip()
     entry["content_sha256"] = compute_canonical_json_sha256(_lock_payload_for_hash(entry))
 
     vault_manifest = vault_dir / "lock_manifest.json"
@@ -583,6 +624,176 @@ def verify_locked_checkpoints(
                 elif compute_file_sha256(vfile) != spec["sha256"]:
                     issues.append(f"Lock {lid!r}: SHA-256 mismatch for vault file {vfile}")
     return {"ok": not issues, "lock_count": len(locks), "issues": issues}
+
+
+def verify_eval_against_locked_checkpoint(
+    lock_id: str,
+    eval_groups: Sequence[str],
+    *,
+    bench_dir: Path,
+) -> Dict[str, Any]:
+    """Fail-closed check verifying checkpoint integrity hash and `eval_groups ∩ train_groups == ∅`."""
+    locks = load_locked_checkpoints(bench_dir)
+    entry = next((lk for lk in locks if str(lk.get("lock_id") or "") == lock_id), None)
+    eval_count = len(eval_groups) if isinstance(eval_groups, (list, tuple, set, frozenset)) else 0
+    if entry is None:
+        return {
+            "ok": False,
+            "lock_id": lock_id,
+            "run_id": "",
+            "artifact_sha256s": [],
+            "overlap_groups": [],
+            "eval_group_count": eval_count,
+            "train_group_count": 0,
+            "issues": [f"Unknown checkpoint lock_id {lock_id!r} in {bench_dir / LOCKED_CHECKPOINTS_FILENAME}"],
+        }
+    expected_sha = compute_canonical_json_sha256(_lock_payload_for_hash(entry))
+    stored_sha = entry.get("content_sha256")
+    artifact_shas = [str(spec.get("sha256") or "") for spec in (entry.get("artifacts") or ()) if isinstance(spec, dict)]
+    if not isinstance(stored_sha, str) or not stored_sha.strip() or stored_sha.strip() != expected_sha:
+        raw_tg = entry.get("train_groups")
+        train_count = len(raw_tg) if isinstance(raw_tg, (list, tuple, set, frozenset)) else 0
+        return {
+            "ok": False,
+            "lock_id": lock_id,
+            "run_id": str(entry.get("run_id") or ""),
+            "artifact_sha256s": artifact_shas,
+            "overlap_groups": [],
+            "eval_group_count": eval_count,
+            "train_group_count": train_count,
+            "issues": [
+                f"Checkpoint lock {lock_id!r}: content_sha256 missing or mismatch (manifest tampered)"
+            ],
+        }
+    res = verify_eval_groups_disjoint(eval_groups, entry.get("train_groups"))
+    return {
+        "lock_id": lock_id,
+        "run_id": str(entry.get("run_id") or ""),
+        "artifact_sha256s": artifact_shas,
+        **res,
+    }
+
+
+def audit_ledger_split_provenance(
+    ledger_path: Path,
+    *,
+    legacy_run_ids: Sequence[str] = (),
+) -> List[str]:
+    """Ratcheted gate requiring promoted runs (outside `legacy_run_ids`) to carry a verified `split_audit`."""
+    rows = load_ledger_entries(ledger_path)
+    legacy = {str(x).strip() for x in legacy_run_ids if str(x).strip()}
+    issues: List[str] = []
+    for idx, rec in enumerate(rows, start=1):
+        rid = str(rec["run_id"]).strip()
+        status = str(rec.get("status") or "").strip()
+        if status != "promoted" or rid in legacy:
+            continue
+        sa = rec.get("split_audit")
+        if sa is None:
+            issues.append(
+                f"[LedgerSplitAuditMissing] {ledger_path.name} Row {idx} ({rid}): "
+                "promoted run is missing required 'split_audit' provenance block"
+            )
+            continue
+        for err in verify_split_audit_block(sa, require_verified=True, context=f"{ledger_path.name} Row {idx} ({rid})"):
+            if err.startswith("[SplitAuditInvalid]"):
+                issues.append(err.replace("[SplitAuditInvalid]", "[LedgerSplitAuditInvalid]", 1))
+            else:
+                issues.append(f"[LedgerSplitAuditInvalid] {err}")
+    return issues
+
+
+_NON_RATE_METRIC_TOKENS = ("loss", "latency", "time", "duration", "fps", "count", "epoch", "lr", "ram", "memory", "size")
+_DATA_CHANGE_KEYS = ("train_count", "dataset_size", "num_samples", "imgsz", "resolution", "image_size")
+
+
+def _extract_arch_key(rec: Mapping[str, Any]) -> str:
+    params = rec.get("params") if isinstance(rec.get("params"), dict) else {}
+    for key in ("architecture", "model", "backbone"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return "__default__"
+
+
+def _data_volume_signature(rec: Mapping[str, Any]) -> Dict[str, Any]:
+    params = rec.get("params") if isinstance(rec.get("params"), dict) else {}
+    sig: Dict[str, Any] = {}
+    for k in _DATA_CHANGE_KEYS:
+        if k in params and params[k] is not None:
+            sig[k] = params[k]
+    sa = rec.get("split_audit")
+    if isinstance(sa, dict) and sa.get("train_count") is not None:
+        sig["split_audit.train_count"] = sa["train_count"]
+    return sig
+
+
+def _data_volume_changed(base_rec: Mapping[str, Any], cand_rec: Mapping[str, Any]) -> bool:
+    base_sig = _data_volume_signature(base_rec)
+    cand_sig = _data_volume_signature(cand_rec)
+    for k in set(base_sig.keys()) | set(cand_sig.keys()):
+        if k == "split_audit.train_count":
+            if k in base_sig and k in cand_sig and base_sig[k] != cand_sig[k]:
+                return True
+            continue
+        if base_sig.get(k) != cand_sig.get(k):
+            return True
+    return False
+
+
+def _is_rate_metric_key(metric_key: str) -> bool:
+    low = metric_key.lower()
+    return not any(tok in low for tok in _NON_RATE_METRIC_TOKENS)
+
+
+def detect_suspicious_metric_jumps(
+    ledger_path: Path,
+    *,
+    jump_threshold_pp: float = 20.0,
+) -> List[str]:
+    """Emit advisory warnings when a run jumps > `jump_threshold_pp` over a clean-split matched baseline."""
+    rows = load_ledger_entries(ledger_path)
+    baselines: Dict[str, Dict[str, Any]] = {}
+    for rec in rows:
+        if str(rec.get("status") or "").strip() != "baseline":
+            continue
+        sa = rec.get("split_audit")
+        if sa is None or verify_split_audit_block(sa, require_verified=True):
+            continue
+        arch = _extract_arch_key(rec)
+        baselines.setdefault(arch, rec)
+
+    advisories: List[str] = []
+    if not baselines:
+        return advisories
+
+    for rec in rows:
+        rid = str(rec["run_id"]).strip()
+        status = str(rec.get("status") or "").strip()
+        if status in ("baseline", "rejected_dead_end"):
+            continue
+        arch = _extract_arch_key(rec)
+        base = baselines.get(arch)
+        if base is None or str(base["run_id"]).strip() == rid:
+            continue
+        if _data_volume_changed(base, rec):
+            continue
+        base_metrics = flatten_numeric_metrics(base.get("metrics") or {})
+        cand_metrics = flatten_numeric_metrics(rec.get("metrics") or {})
+        for mkey, bval in sorted(base_metrics.items()):
+            if mkey not in cand_metrics or not _is_rate_metric_key(mkey):
+                continue
+            cval = cand_metrics[mkey]
+            scale_tol = (jump_threshold_pp / 100.0) if max(abs(bval), abs(cval)) <= 1.05 else jump_threshold_pp
+            delta = cval - bval
+            if delta > scale_tol:
+                advisories.append(
+                    f"[LedgerMetricJumpAdvisory] {ledger_path.name} run {rid!r} jumped +{delta:.4f} "
+                    f"on '{mkey}' vs clean-split baseline {base['run_id']!r} ({bval:.4f} -> {cval:.4f}) "
+                    "with unchanged data-volume/resolution params — verify split disjointness."
+                )
+                break
+    return advisories
 
 
 def restore_locked_checkpoint(

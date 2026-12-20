@@ -336,10 +336,41 @@ class TestConfig(unittest.TestCase):
                 {"schema_version": "1.0", "train": {"extra_validation_commands": [[]]}},
                 {"schema_version": "1.0", "worktree": {"auto_sync_fresh_worktree": "yes"}},
                 {"schema_version": "1.0", "worktree": {"default_branch": ""}},
+                {"schema_version": "1.0", "ledger": {"require_split_audit_for_promoted": "yes"}},
+                {"schema_version": "1.0", "ledger": {"jump_warning_pp": 0}},
+                {"schema_version": "1.0", "ledger": {"jump_warning_pp": True}},
             ]
             for bad in bad_docs:
                 cfg_path.write_text(json.dumps(bad), encoding="utf-8")
                 with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad!r}"):
+                    load_config(root, require_config=True)
+
+            # Valid ledger split_audit settings
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "ledger": {
+                            "require_split_audit_for_promoted": True,
+                            "split_audit_legacy_run_ids": ["old-run-1"],
+                            "jump_warning_pp": 15.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            lcfg = load_config(root, require_config=True).ledger
+            self.assertTrue(lcfg.require_split_audit_for_promoted)
+            self.assertEqual(lcfg.split_audit_legacy_run_ids, ("old-run-1",))
+            self.assertEqual(lcfg.jump_warning_pp, 15.0)
+
+            # Non-finite JSON constants (NaN / Infinity) fail closed
+            for raw_bad in (
+                '{"schema_version": "1.0", "ledger": {"jump_warning_pp": NaN}}',
+                '{"schema_version": "1.0", "ledger": {"jump_warning_pp": Infinity}}',
+            ):
+                cfg_path.write_text(raw_bad, encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {raw_bad}"):
                     load_config(root, require_config=True)
 
 
