@@ -2,7 +2,7 @@
 
 `rule0` is designed **universal-first**: ~85% of the repository works in **any** coding agent harness (Antigravity, Devin, OpenAI Codex, Claude Code, Cursor, Windsurf, Copilot, or plain developer CLI) with zero vendor lock-in.
 
-> **Fastest Path (AI Agent Cold Start):** Inside your target repository, tell your coding agent: *"Attach `https://github.com/rwalsh849/rule0.git` at `.rule0` pinned to `v0.10.0` and execute `.rule0/skills/adopt-rule0/SKILL.md` end-to-end (architecture discovery, `.agents/rule0.json`, `--baseline-report` + one-way brownfield ratchets, starter `docs/agents/DOMAIN_PROBES.md`, Git hooks, and Dev-Governance Air-Gap), then stop for my review before committing."*
+> **Fastest Path (AI Agent Cold Start):** Inside your target repository, tell your coding agent: *"Attach `https://github.com/rwalsh849/rule0.git` at `.rule0` pinned to `v0.11.0` and execute `.rule0/skills/adopt-rule0/SKILL.md` end-to-end (architecture discovery, `.agents/rule0.json`, `--baseline-report` + one-way brownfield ratchets, starter `docs/agents/DOMAIN_PROBES.md`, Git hooks, and Dev-Governance Air-Gap), then stop for my review before committing."*
 
 ---
 
@@ -12,7 +12,7 @@ Mount `rule0` at `.rule0/` inside a consumer repository, pinned to an explicit S
 
 ```bash
 git submodule add https://github.com/rwalsh849/rule0.git .rule0
-git -C .rule0 checkout v0.10.0
+git -C .rule0 checkout v0.11.0
 ```
 
 For existing ("brownfield") repositories or first-time setup, run the Cold-Start Onboarding skill ([`skills/adopt-rule0/SKILL.md`](skills/adopt-rule0/SKILL.md)) and `python3 .rule0/rule0/guard.py --repo-root . --baseline-report --json` to generate `.agents/rule0.json`, a tailored `docs/agents/DOMAIN_PROBES.md`, and decreasing-only brownfield ratchets (`locked_clean_paths` + `ratchet_caps`) without weakening `--check-diff` on new code.
@@ -54,3 +54,56 @@ Plus reference `.rule0/enforcement/github-actions/rule0-ci.yml` from `.github/wo
 2. **Use typed config knobs (`.agents/rule0.json`), never repo-name checks:** Optional behaviors (e.g., `check_inline_vocab_in_diff`, `enforce_dependabot_gate`, `check_hardcoded_paths_in_src`) are explicit booleans/fields in `.agents/rule0.json`.
 3. **Keep domain invariants in `scripts/rule0_repo_checks.py`:** Anything tied to one project's stack (simulator parity, search-engine index rules, Pydantic↔TS schemas) stays out of `rule0`.
 4. **Workspace precedence:** If a single consumer must override a shared skill, placing `.agents/skills/<name>/SKILL.md` in that workspace cleanly takes precedence over the shared skill.
+
+---
+
+## 4. Non-Python & Polyglot Repositories
+
+`rule0`'s core AST scanner checks Python files; non-Python and polyglot repositories get native enforcement without custom regex parsers via two typed config fields in `.agents/rule0.json`:
+
+1. **`spec.source_extensions`** *(default `[".py"]`)* — Tells `rule0/spec.py --check-module-coverage` and `rule0/guard.py --check-diff` (`spec.require_spec_touch_on_new_module`) which source file extensions belong in `spec/architecture/system_graph.json` (e.g., `[".ts", ".tsx"]`, `[".go"]`, `[".rs"]`).
+2. **`rule0.extra_check_commands`** *(default `[]`)* — List of argv string lists executed directly (`shell=False`) inside `rule0/guard.py --check` (and therefore Git hooks and CI). Any missing executable or non-zero exit code fails closed with `[ExtraCheckCommand]`.
+
+```json
+{
+  "rule0": {
+    "strict_src_dirs": ["frontend/src"],
+    "extra_check_commands": [
+      ["npx", "tsc", "--noEmit"],
+      ["npx", "eslint", "src"]
+    ]
+  },
+  "spec": {
+    "source_extensions": [".ts", ".tsx"],
+    "enforce_module_coverage": true,
+    "require_spec_touch_on_new_module": true
+  }
+}
+```
+
+Other ecosystem examples: `["npx", "biome", "check", "."]`, `["npx", "dependency-cruiser", "src"]`, `["golangci-lint", "run"]`, or `["cargo", "clippy", "--", "-D", "warnings"]`.
+
+---
+
+## 5. Pluggable Issue Trackers (`github`, `local`, `custom`)
+
+`rule0/queue.py` talks to an `IssueTrackerBackend` protocol defined in `rule0/tracker.py` so repositories are not locked to GitHub Issues:
+
+| `queue.tracker_backend` | Behavior | PR Operations |
+| :--- | :--- | :--- |
+| `"github"` *(default)* | Built-in `GitHubTrackerBackend` using GitHub REST/GraphQL (`github_repo` or `--repo`). Supports `--blocked-by` and `update_issue(..., blocked_by=...)` via GraphQL `addBlockedBy` / `removeBlockedBy` (requires `GITHUB_TOKEN` / `GH_TOKEN`). | Supported (`create-pr`, `flag-context --create-draft-pr`, `retarget-pr`, `promote`). |
+| `"local"` | Built-in offline `LocalJsonlTrackerBackend` stored at `queue.local_queue_relpath` (default `.agents/local_queue.jsonl`, strictly confined inside `repo_root`). Allocates `LOCAL-1`, `LOCAL-2`, ... and enforces `blocked_by` edges. | Fails closed (`supports_prs = False`) before mutating labels/comments. |
+| `"custom"` | Loads a repo-confined Python plugin at `queue.tracker_module` (e.g., `"scripts/linear_tracker.py"` or `"scripts/beads_tracker.py"`). | Opt-in via `supports_prs = True` and PR methods. |
+
+### Custom Tracker Plugin Contract
+
+Expose `create_tracker(repo_root, config)` in `queue.tracker_module`, returning an object with:
+- `backend_name: str` (non-empty) and `supports_prs: bool`
+- Callable methods: `ensure_labels(desired)`, `list_open_issues()`, `get_issue(issue_id)`, `create_issue(title=..., body=..., labels=..., blocked_by=...)`, `update_issue(issue_id, labels=..., state=..., title=..., body=..., blocked_by=...)`, `add_comment(issue_id, body)`
+- Optional when `supports_prs = True`: `create_pr(...)`, `retarget_pr(...)`, `promote_pr(...)`
+
+Copy-pasteable reference templates (pure Python standard library):
+- [`examples/trackers/linear_tracker.py`](examples/trackers/linear_tracker.py) — Linear GraphQL API adapter (`LINEAR_API_KEY`, `LINEAR_TEAM_KEY`)
+- [`examples/trackers/beads_tracker.py`](examples/trackers/beads_tracker.py) — Beads (`bd` CLI) adapter
+
+This keeps external SDKs and credentials (Linear, Jira, GitLab, Beads `bd`) strictly out of `rule0/` so `rule0/` stays pure Python standard library.
