@@ -337,6 +337,7 @@ class TestConfig(unittest.TestCase):
                 {"schema_version": "1.0", "worktree": {"auto_sync_fresh_worktree": "yes"}},
                 {"schema_version": "1.0", "worktree": {"default_branch": ""}},
                 {"schema_version": "1.0", "ledger": {"require_split_audit_for_promoted": "yes"}},
+                {"schema_version": "1.0", "ledger": {"check_prf1_consistency": "no"}},
                 {"schema_version": "1.0", "ledger": {"jump_warning_pp": 0}},
                 {"schema_version": "1.0", "ledger": {"jump_warning_pp": True}},
             ]
@@ -352,6 +353,7 @@ class TestConfig(unittest.TestCase):
                         "schema_version": "1.0",
                         "ledger": {
                             "require_split_audit_for_promoted": True,
+                            "check_prf1_consistency": False,
                             "split_audit_legacy_run_ids": ["old-run-1"],
                             "jump_warning_pp": 15.0,
                         },
@@ -361,6 +363,7 @@ class TestConfig(unittest.TestCase):
             )
             lcfg = load_config(root, require_config=True).ledger
             self.assertTrue(lcfg.require_split_audit_for_promoted)
+            self.assertFalse(lcfg.check_prf1_consistency)
             self.assertEqual(lcfg.split_audit_legacy_run_ids, ("old-run-1",))
             self.assertEqual(lcfg.jump_warning_pp, 15.0)
 

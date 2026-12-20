@@ -429,9 +429,48 @@ def _numeric_literal_value(node: ast.AST) -> Optional[float]:
     return None
 
 
-def _is_subprocess_call(call: ast.Call) -> bool:
+_FIXTURE_FUNC_NAMES: frozenset[str] = frozenset(
+    {"setUp", "setUpClass", "tearDown", "tearDownClass", "setUpModule", "tearDownModule"}
+)
+
+
+def _collect_subprocess_aliases(tree: ast.AST) -> Tuple[set[str], set[str]]:
+    mod_aliases: set[str] = set()
+    fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "subprocess":
+                    mod_aliases.add(alias.asname or "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in _SUBPROCESS_FUNCS:
+                    fn_aliases.add(alias.asname or alias.name)
+    return mod_aliases, fn_aliases
+
+
+def _is_pytest_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id == "fixture":
+            return True
+        if isinstance(target, ast.Attribute) and target.attr == "fixture":
+            return True
+    return False
+
+
+def _is_subprocess_call(
+    call: ast.Call,
+    mod_aliases: Optional[set[str]] = None,
+    fn_aliases: Optional[set[str]] = None,
+) -> bool:
     dotted = _call_dotted_name(call)
-    if dotted.startswith("subprocess.") and dotted.split(".", 1)[1] in _SUBPROCESS_FUNCS:
+    if "." in dotted:
+        mod_name, attr_name = dotted.split(".", 1)
+        allowed_mods = mod_aliases if mod_aliases is not None else {"subprocess"}
+        if mod_name in allowed_mods and attr_name in _SUBPROCESS_FUNCS:
+            return True
+    elif fn_aliases and dotted in fn_aliases:
         return True
     return False
 
@@ -474,11 +513,16 @@ def audit_test_files_static(
                     violations.append(f"[TestAuditParseError] {rel}: {exc}")
                     continue
                 lines = source.splitlines()
+                sp_mod_aliases, sp_fn_aliases = _collect_subprocess_aliases(tree)
 
                 for node in ast.walk(tree):
                     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         continue
-                    if not node.name.startswith("test_"):
+                    if not (
+                        node.name.startswith("test_")
+                        or node.name in _FIXTURE_FUNC_NAMES
+                        or _is_pytest_fixture(node)
+                    ):
                         continue
 
                     subprocess_count = 0
@@ -499,7 +543,7 @@ def audit_test_files_static(
                             for inner in ast.walk(sub):
                                 if (
                                     isinstance(inner, ast.Call)
-                                    and _is_subprocess_call(inner)
+                                    and _is_subprocess_call(inner, sp_mod_aliases, sp_fn_aliases)
                                     and _is_sys_executable_arg(inner)
                                 ):
                                     if inner.lineno not in flagged_loop_lines and not _has_rule0_ok(lines, inner.lineno):
@@ -509,7 +553,7 @@ def audit_test_files_static(
                                             "`sys.executable` subprocesses sequentially inside a loop"
                                         )
                         if isinstance(sub, ast.Call):
-                            if _is_subprocess_call(sub):
+                            if _is_subprocess_call(sub, sp_mod_aliases, sp_fn_aliases):
                                 subprocess_count += 1
                             if check_sleep_calls and _is_sleep_call(sub) and sub.args:
                                 dur = _numeric_literal_value(sub.args[0])

@@ -398,6 +398,35 @@ class TestLedgerCore(unittest.TestCase):
             doc_jump = _json.loads(buf_jump.getvalue())
             self.assertGreaterEqual(doc_jump["advisory_count"], 1)
 
+    def test_prf1_skips_macro_weighted_harmonic_check_but_keeps_finite_and_binary_checks(self) -> None:
+        from rule0.ledger import check_metrics_prf1_consistency
+
+        # Mathematically valid macro/weighted metrics where F1 != harmonic mean(P, R)
+        self.assertEqual(
+            check_metrics_prf1_consistency(
+                {
+                    "macro_precision": 0.75,
+                    "macro_recall": 0.75,
+                    "macro_f1": 0.667,
+                    "weighted_precision": 0.80,
+                    "weighted_recall": 0.60,
+                    "weighted_f1": 0.55,
+                    "macro": {"precision": 0.75, "recall": 0.75, "f1": 0.667},
+                }
+            ),
+            [],
+        )
+        # Non-finite / non-numeric values inside macro_* MUST still fail closed
+        bad_macro = check_metrics_prf1_consistency(
+            {"macro_precision": 0.75, "macro_recall": float("nan"), "macro_f1": 0.667}
+        )
+        self.assertTrue(any("LedgerPrecisionRecallF1Mismatch" in v for v in bad_macro), bad_macro)
+        # Standard binary and micro_* triples MUST still enforce harmonic mean
+        bad_micro = check_metrics_prf1_consistency(
+            {"micro_precision": 0.90, "micro_recall": 0.90, "micro_f1": 0.50}
+        )
+        self.assertTrue(any("LedgerPrecisionRecallF1Mismatch" in v for v in bad_micro), bad_micro)
+
 
 if __name__ == "__main__":
     unittest.main()

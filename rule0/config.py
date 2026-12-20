@@ -232,6 +232,7 @@ class LedgerConfig:
     mlflow_uri_env_var: str = "RULE0_MLFLOW_TRACKING_URI"
     provenance_watch_paths: Tuple[str, ...] = ("src", "scripts", "backend")
     require_split_audit_for_promoted: bool = False
+    check_prf1_consistency: bool = True
     split_audit_legacy_run_ids: Tuple[str, ...] = ()
     jump_warning_pp: float = 20.0
 
@@ -394,6 +395,7 @@ _KNOWN_LEDGER_KEYS = frozenset(
         "mlflow_uri_env_var",
         "provenance_watch_paths",
         "require_split_audit_for_promoted",
+        "check_prf1_consistency",
         "split_audit_legacy_run_ids",
         "jump_warning_pp",
     }
@@ -938,6 +940,11 @@ def _parse_ledger_section(raw: Mapping[str, Any]) -> LedgerConfig:
         )
         if "require_split_audit_for_promoted" in raw
         else defaults.require_split_audit_for_promoted,
+        check_prf1_consistency=_require_bool(
+            raw["check_prf1_consistency"], "ledger.check_prf1_consistency"
+        )
+        if "check_prf1_consistency" in raw
+        else defaults.check_prf1_consistency,
         split_audit_legacy_run_ids=_require_str_tuple(
             raw["split_audit_legacy_run_ids"], "ledger.split_audit_legacy_run_ids"
         )

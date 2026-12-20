@@ -128,6 +128,7 @@
         "mlflow_uri_env_var": { "type": "string", "default": "RULE0_MLFLOW_TRACKING_URI" },
         "provenance_watch_paths": { "type": "array", "items": { "type": "string" }, "default": ["src", "scripts", "backend"] },
         "require_split_audit_for_promoted": { "type": "boolean", "default": false },
+        "check_prf1_consistency": { "type": "boolean", "default": true },
         "split_audit_legacy_run_ids": { "type": "array", "items": { "type": "string" }, "default": [] },
         "jump_warning_pp": { "type": "number", "minimum": 1, "default": 20.0 }
       }
