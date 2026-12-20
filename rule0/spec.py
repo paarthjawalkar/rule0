@@ -52,7 +52,7 @@ VALID_TIERS: frozenset[str] = frozenset(
 VALID_DECISION_STATUSES: frozenset[str] = frozenset(
     {
         "accepted",
-        "provisional_pending_field_test",
+        "provisional",
         "pending_decision",
         "superseded",
         "rejected",
@@ -62,7 +62,7 @@ VALID_DECISION_STATUSES: frozenset[str] = frozenset(
 VALID_BLOCKING_FOR: frozenset[str] = frozenset(
     {
         "none",
-        "field_flight",
+        "preprod",
         "release",
     }
 )
@@ -106,7 +106,7 @@ CAP_REQUIRED_FRONTMATTER_KEYS: Tuple[str, ...] = (
 )
 
 CAP_REQUIRED_HEADINGS: Tuple[str, ...] = (
-    "## Purpose & Physics",
+    "## Purpose & Behavior",
     "## Fail-Closed Invariants",
     "## Abstract Operator Affordances",
 )
@@ -2511,7 +2511,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--fail-on-blocking-decisions",
-        choices=("field_flight", "release"),
+        choices=("preprod", "release"),
         default=None,
         help="Fail closed (exit 1) if any pending_decision or open_question has blocking_for equal to the given milestone",
     )
