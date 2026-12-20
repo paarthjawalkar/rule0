@@ -162,7 +162,9 @@ def _stmt_always_exits(stmt: ast.stmt) -> bool:
 def _stmt_may_escape_without_exit(stmt: ast.stmt, *, inside_loop: bool = False) -> bool:
     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return False
-    if isinstance(stmt, (ast.Return, ast.Yield, ast.YieldFrom)):
+    if isinstance(stmt, ast.Return):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, (ast.Yield, ast.YieldFrom)):
         return True
     if isinstance(stmt, (ast.Break, ast.Continue)):
         return not inside_loop

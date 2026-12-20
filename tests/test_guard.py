@@ -1557,6 +1557,112 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             )
             self.assertEqual(hook_deny["decision"], "deny", hook_deny)
 
+    def test_invariant_shell_prefix_equivalence_for_release_and_diff_guards(self) -> None:
+        from rule0._guard_hooks import classify_diff_guard_mode
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo = base / "repo"
+            repo.mkdir()
+            _init_git_repo(repo)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            cmds = [
+                "commit -m ok",
+                "commit -am ok",
+                "push origin main",
+                "merge feat/x",
+                "merge --ff-only origin/main",
+                "rebase origin/main",
+            ]
+            for sub in cmds:
+                bare_rel = classify_release_cmd(f"git {sub}", repo, repo)
+                dash_c_rel = classify_release_cmd(f"git -C {repo} {sub}", base, base)
+                cd_rel = classify_release_cmd(f"cd repo && git {sub}", base, base)
+                self.assertEqual(dash_c_rel[:2], bare_rel[:2], sub)
+                self.assertEqual(cd_rel[:2], bare_rel[:2], sub)
+                if bare_rel[0]:
+                    self.assertEqual(dash_c_rel[2], bare_rel[2], sub)
+                    self.assertEqual(cd_rel[2], bare_rel[2], sub)
+
+                bare_mode = classify_diff_guard_mode(f"git {sub}", repo)
+                dash_c_mode = classify_diff_guard_mode(f"git -C {repo} {sub}", base)
+                cd_mode = classify_diff_guard_mode(f"cd repo && git {sub}", base)
+                self.assertEqual(dash_c_mode, bare_mode, sub)
+                self.assertEqual(cd_mode, bare_mode, sub)
+
+            train_wt = base / "train-wt"
+            train_wt.mkdir()
+            _init_git_repo(train_wt)
+            subprocess.run(["git", "-C", str(train_wt), "checkout", "-b", "integrate/train"], check=True, capture_output=True)
+            (train_wt / "README.md").write_text("t\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(train_wt), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(train_wt), "commit", "-m", "t"], check=True, capture_output=True)
+
+            for cwd, cmd in (
+                (train_wt, "git merge --squash pr-1"),
+                (base, f"git -C {train_wt} merge --squash pr-1"),
+                (base, "cd train-wt && git merge --squash pr-1"),
+            ):
+                res = check_pr_integration_command_guard(
+                    cmd, cwd, enforce_pr_integration=True, enforce_dependabot_gate=True
+                )
+                self.assertIsNotNone(res, cmd)
+                self.assertIn("PR Integration Gate", res or "", cmd)
+
+    def test_invariant_ast_exit_analysis_combinator_matrix(self) -> None:
+        from rule0._guard_ast import scan_python_file
+        from rule0.config import load_config
+
+        cfg = load_config(Path("."))
+        must_flag = [
+            ("pass", "        pass\n"),
+            ("return_none", "        return None\n"),
+            ("if_raise_no_else", "        if c:\n            raise\n"),
+            ("if_return_then_raise", "        if not c:\n            return None\n        raise\n"),
+            ("if_yield_then_raise", "        if c:\n            yield 1\n        raise\n"),
+            ("loop_return_then_raise", "        for x in xs:\n            if x:\n                return x\n        raise\n"),
+            ("nested_def_raise", "        def inner():\n            raise ValueError('x')\n        return inner\n"),
+            ("try_if_return_finally_pass", "        try:\n            if c:\n                return\n        finally:\n            pass\n"),
+            ("match_without_catchall", "        match x:\n            case 1:\n                raise\n"),
+        ]
+        must_allow = [
+            ("bare_raise", "        raise\n"),
+            ("sys_exit", "        sys.exit(1)\n"),
+            ("if_else_exit", "        if c:\n            raise\n        else:\n            sys.exit(1)\n"),
+            ("with_raise", "        with ctx():\n            raise\n"),
+            ("inner_loop_break_then_raise", "        for x in xs:\n            if x:\n                break\n        raise\n"),
+            ("try_finally_raise", "        try:\n            cleanup()\n        finally:\n            raise\n"),
+            ("try_except_else_raise", "        try:\n            risky()\n        except OSError:\n            raise\n        else:\n            raise\n"),
+            ("match_with_catchall", "        match x:\n            case 1:\n                raise\n            case _:\n                sys.exit(1)\n"),
+        ]
+
+        for label, body in must_flag:
+            src = f"def f(c, xs, x, ctx):\n    try:\n        return 1\n    except Exception:\n{body}"
+            res = scan_python_file(Path("m.py"), "m.py", in_strict_src=True, cfg=cfg, source_override=src)
+            self.assertTrue(res["broad"], f"Expected [BroadExcept] for {label}")
+
+        for label, body in must_allow:
+            src = f"import sys\ndef f(c, xs, x, ctx):\n    try:\n        return 1\n    except Exception:\n{body}"
+            res = scan_python_file(Path("m.py"), "m.py", in_strict_src=True, cfg=cfg, source_override=src)
+            self.assertEqual(res["broad"], [], f"Unexpected [BroadExcept] for {label}: {res['broad']}")
+
+        for kw in ("break", "continue"):
+            src = (
+                "def f(c, items):\n"
+                "    for _ in items:\n"
+                "        try:\n"
+                "            return 1\n"
+                "        except Exception:\n"
+                "            if c:\n"
+                f"                {kw}\n"
+                "            raise\n"
+            )
+            res = scan_python_file(Path("m.py"), "m.py", in_strict_src=True, cfg=cfg, source_override=src)
+            self.assertTrue(res["broad"], f"Expected [BroadExcept] for outer loop {kw}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,14 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
+    if _THIS_ROOT not in sys.path:
+        sys.path.insert(0, _THIS_ROOT)
+
 VALID_HASH_ALGORITHMS: Tuple[str, ...] = ("sha256", "md5")
 _MAX_OVERLAP_SAMPLES = 20
 _READ_CHUNK_BYTES = 65536
@@ -501,7 +509,7 @@ def load_records_manifest(
     return normalized
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="rule0 Split-Leakage Audit & Checkpoint Provenance CLI")
     parser.add_argument("--train-manifest", type=Path, default=None, help="JSON/JSONL manifest of training records")
     parser.add_argument("--eval-manifest", type=Path, required=True, help="JSON/JSONL manifest of eval records")
@@ -517,7 +525,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--output", type=Path, default=None, help="Optional path to write canonical JSON output atomically")
     parser.add_argument("--verify-checkpoint-lock", type=Path, default=None, help="Path to locked_checkpoints.json")
     parser.add_argument("--lock-id", default=None, help="Lock ID inside locked_checkpoints.json")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
 
     eval_records = load_records_manifest(
         args.eval_manifest,

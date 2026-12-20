@@ -2,6 +2,25 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.16.3 — Mechanical Release-Quality Gates, `ast.Yield` Exit Fix & `merge --ff-only` Prefix Parity
+
+- **Cross-Function Invariant Matrices (`tests/test_queue.py`, `tests/test_guard.py`, `rule0/_guard_ast.py`, `rule0/_guard_hooks.py`):**
+  - Added state-machine parity matrix (`test_invariant_newly_unblocked_on_train_always_claimable`), shell-prefix invariance matrix (`test_invariant_shell_prefix_equivalence_for_release_and_diff_guards`), and AST control-flow combinator matrix (`test_invariant_ast_exit_analysis_combinator_matrix`).
+  - **Bug fixed (`rule0/_guard_ast.py`):** `_stmt_may_escape_without_exit()` now detects `ast.Expr(value=ast.Yield | ast.YieldFrom)` so `if c: yield 1; raise` inside `except Exception:` is properly flagged under `[BroadExcept]` / `[SilentSwallower]`.
+  - **Bug fixed (`rule0/_guard_hooks.py`):** removed the raw `_DEFAULT_MUTATING_RELEASE_CMD_RE` fallback in `classify_release_cmd()` so bare `git merge --ff-only`, `git -C <repo> merge --ff-only`, and `cd repo && git merge --ff-only` all identically return `(True, False, audit_root)`, and `gh pr create` is handled cleanly in the parsed loop.
+- **Executable Reusable CI Workflow Bash Test (`tests/test_self_checks.py`):**
+  - Extracts and executes the actual `run: |` script from `.github/workflows/rule0-ci.yml` against temp repos covering submodule present, broken `.gitmodules` (fails closed), `rule0_path: ""` `pip` mode, and unsafe `rule0_ref` rejection.
+- **All-CLI Stdlib-Shadowing Probe (`tests/test_self_checks.py`):**
+  - Dynamically executes every public `rule0/*.py` CLI with `rule0/` at `sys.path[0]` and verifies no colliding stdlib module (including `queue`) is shadowed.
+- **Uniform `build_parser()`, `_THIS_DIR` Strip & Mocked CLI-Seam Self-Checks (`rule0/spec.py`, `rule0/ledger.py`, `rule0/split_audit.py`, `scripts/rule0_self_checks.py`):**
+  - Extracted top-level `build_parser()` in `rule0/spec.py`, `rule0/ledger.py`, and `rule0/split_audit.py`, and added the `_THIS_DIR` `sys.path` strip bootstrap to `rule0/split_audit.py`.
+  - Tightened `_check_cli_script_sys_path_bootstrap()` to cover every CLI defining `main()`, updated `_check_cli_uses_argparse()` to require top-level `build_parser()`, and added `_check_mocked_cli_seam_tests()` (`[SelfCheckCLISeamTest]`).
+
+### Upgrade Notes
+- **Drop-in backwards compatible** with `v0.16.2`.
+- **Uniform CLI parser helpers:** `rule0.spec.build_parser()`, `rule0.ledger.build_parser()`, and `rule0.split_audit.build_parser()` are now exported at module top level; `rule0/split_audit.py` now strips `_THIS_DIR` from `sys.path` during direct-script execution.
+- **Two latent bug fixes:** `except Exception:` handlers with `yield` / `yield from` before a trailing `raise` are now flagged (AST check tighter), and `classify_release_cmd()` behaves consistently across bare, `git -C`, and `cd && git` prefixes for `merge --ff-only`.
+
 ## 0.16.2 — Cold-Audit Fixes: Sequential AST Exits, `macro_*`/`weighted_*` P/R/F1, `integrated:train` Blockers, `PreToolUse` `git -C`/`cd`/`--staged` & Cross-Platform Polish
 
 - **Sequential Control-Flow Exit Analysis (`rule0/_guard_ast.py`, `rule0/guard.py` — closes #47):**

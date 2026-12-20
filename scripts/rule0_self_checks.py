@@ -686,20 +686,15 @@ def _check_cli_script_sys_path_bootstrap(root: Path, violations: List[str]) -> N
         has_main = any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
         if not has_main:
             continue
-        imports_rule0 = any(
-            (isinstance(node, ast.Import) and any(a.name.startswith("rule0") for a in node.names))
-            or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("rule0"))
-            for node in tree.body
-        )
-        if imports_rule0 and (
+        if (
             "if __package__ in (None," not in source
             or "_THIS_DIR" not in source
             or "sys.path[:]" not in source
         ):
             violations.append(
-                f"[SelfCheckCLIBootstrap] CLI module `rule0/{py_file.name}` imports `rule0.*` at top level "
+                f"[SelfCheckCLIBootstrap] CLI module `rule0/{py_file.name}` defines `main()` "
                 "without `if __package__ in (None, \"\"):` sys.path bootstrap stripping `_THIS_DIR` "
-                "(prevents `rule0/queue.py` from shadowing stdlib `queue`)"
+                "(prevents `rule0/` modules like `queue.py` from shadowing stdlib)"
             )
 
 
@@ -735,10 +730,57 @@ def _check_cli_uses_argparse(root: Path, violations: List[str]) -> None:
             )
             for node in ast.walk(tree)
         )
-        if not (imports_argparse and builds_parser):
+        has_build_parser = any(
+            isinstance(node, ast.FunctionDef) and node.name == "build_parser" for node in tree.body
+        )
+        if not (imports_argparse and builds_parser and has_build_parser):
             violations.append(
                 f"[SelfCheckCLIHelp] CLI module `rule0/{py_file.name}` defines `main()` without "
-                "argparse ArgumentParser (--help support required)"
+                "top-level `build_parser()` using argparse ArgumentParser (--help & parser-seam testing required)"
+            )
+
+
+def _check_mocked_cli_seam_tests(root: Path, violations: List[str]) -> None:
+    rule0_dir = root / "rule0"
+    tests_dir = root / "tests"
+    if not rule0_dir.is_dir() or not tests_dir.is_dir():
+        return
+    cli_filenames: set[str] = set()
+    for py_file in sorted(rule0_dir.glob("*.py")):
+        if py_file.name == "__init__.py" or py_file.name.startswith("_"):
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body):
+            cli_filenames.add(py_file.name)
+    if not cli_filenames:
+        return
+
+    mock_markers = ("runner=", "CommandRunner", "fake_runner")
+    for test_file in sorted(tests_dir.glob("test_*.py")):
+        rel = test_file.relative_to(root).as_posix()
+        try:
+            source = test_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        has_mock_runner = any(m in source for m in mock_markers) or bool(
+            re.search(r"patch\([^)]*subprocess", source)
+        )
+        if not has_mock_runner:
+            continue
+        refs_cli_script = any(
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in cli_filenames
+            for node in ast.walk(tree)
+        )
+        if refs_cli_script and "build_parser" not in source and "subprocess.run" not in source:
+            violations.append(
+                f"[SelfCheckCLISeamTest] {rel} mocks a runner invoking a first-party CLI script "
+                "without validating generated argv against `build_parser()` (or running a real subprocess)"
             )
 
 
@@ -815,5 +857,6 @@ def audit_repo(repo_root: Path, config: Any) -> List[str]:
     _check_pyproject_cli_scripts(root, violations)
     _check_cli_script_sys_path_bootstrap(root, violations)
     _check_cli_uses_argparse(root, violations)
+    _check_mocked_cli_seam_tests(root, violations)
     _check_no_hardcoded_origin_main(root, violations)
     return violations

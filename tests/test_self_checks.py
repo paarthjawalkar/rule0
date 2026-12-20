@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -339,7 +342,13 @@ class TestRule0SelfChecks(unittest.TestCase):
             root = Path(td)
             _write_minimal_repo(root)
             (root / "rule0" / "guard.py").write_text(
-                "import argparse\n\ndef main():\n    argparse.ArgumentParser()\n    return 0\n",
+                "import argparse, sys\n"
+                "from pathlib import Path\n"
+                "if __package__ in (None, ''):\n"
+                "    _THIS_DIR = str(Path(__file__).resolve().parent)\n"
+                "    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]\n"
+                "def build_parser():\n    return argparse.ArgumentParser()\n"
+                "def main():\n    build_parser().parse_args()\n    return 0\n",
                 encoding="utf-8",
             )
             viols = self.self_checks.audit_repo(root, None)
@@ -416,8 +425,28 @@ class TestRule0SelfChecks(unittest.TestCase):
             viols = self.self_checks.audit_repo(root, None)
             self.assertTrue(any("[SelfCheckCLIHelp]" in v and "guard.py" in v for v in viols), viols)
 
+            # Inline ArgumentParser without top-level build_parser() must fail closed
             (root / "rule0" / "guard.py").write_text(
-                "import argparse\n\ndef main():\n    argparse.ArgumentParser().parse_args()\n    return 0\n",
+                "import argparse, sys\n"
+                "from pathlib import Path\n"
+                "if __package__ in (None, ''):\n"
+                "    _THIS_DIR = str(Path(__file__).resolve().parent)\n"
+                "    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]\n"
+                "def main():\n    argparse.ArgumentParser().parse_args()\n    return 0\n",
+                encoding="utf-8",
+            )
+            viols_no_bp = self.self_checks.audit_repo(root, None)
+            self.assertTrue(any("[SelfCheckCLIHelp]" in v and "build_parser" in v for v in viols_no_bp), viols_no_bp)
+
+            # Top-level build_parser() + _THIS_DIR strip clears all CLI checks
+            (root / "rule0" / "guard.py").write_text(
+                "import argparse, sys\n"
+                "from pathlib import Path\n"
+                "if __package__ in (None, ''):\n"
+                "    _THIS_DIR = str(Path(__file__).resolve().parent)\n"
+                "    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]\n"
+                "def build_parser():\n    return argparse.ArgumentParser()\n"
+                "def main():\n    build_parser().parse_args()\n    return 0\n",
                 encoding="utf-8",
             )
             self.assertEqual(self.self_checks.audit_repo(root, None), [])
@@ -461,26 +490,169 @@ class TestRule0SelfChecks(unittest.TestCase):
             viols = self.self_checks.audit_repo(root, None)
             self.assertTrue(any("[SelfCheckCLIBootstrap]" in v and "guard.py" in v for v in viols), viols)
 
-        # Live check: executing rule0/guard.py directly as a script must NOT leave rule0/ shadowing stdlib queue
-        probe = (
-            "import runpy, sys, queue; "
-            "assert hasattr(queue, 'SimpleQueue'); "
-            "sys.argv = ['rule0/guard.py', '--help']; "
-            "sys.path.insert(0, 'rule0'); "
-            "ns = runpy.run_path('rule0/guard.py', run_name='__not_main__'); "
-            "import importlib; sys.modules.pop('queue', None); "
-            "q2 = importlib.import_module('queue'); "
-            "assert hasattr(q2, 'SimpleQueue'), q2.__file__"
+        # Live check: executing EVERY public rule0 CLI directly as a script must NOT shadow stdlib modules
+        cli_files = []
+        for py_file in sorted((REPO_ROOT / "rule0").glob("*.py")):
+            if py_file.name == "__init__.py" or py_file.name.startswith("_"):
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=py_file.name)
+            if any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body):
+                cli_files.append(py_file)
+        colliding_stdlib = sorted(
+            set(sys.stdlib_module_names) & {p.stem for p in (REPO_ROOT / "rule0").glob("*.py")}
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", probe],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10.0,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("queue", colliding_stdlib)
+        rule0_dir_resolved = str((REPO_ROOT / "rule0").resolve())
+
+        def _probe_shadowing(cli_path: Path) -> tuple[str, subprocess.CompletedProcess[str]]:
+            probe = (
+                "import importlib, pathlib, runpy, sys\n"
+                f"rule0_dir = {rule0_dir_resolved!r}\n"
+                f"colliding = {colliding_stdlib!r}\n"
+                f"sys.argv = [{str(cli_path)!r}, '--help']\n"
+                "sys.path.insert(0, rule0_dir)\n"
+                f"runpy.run_path({str(cli_path)!r}, run_name='__not_main__')\n"
+                "import queue as _q\n"
+                "assert hasattr(_q, 'SimpleQueue'), _q.__file__\n"
+                "for mod_name in colliding:\n"
+                "    sys.modules.pop(mod_name, None)\n"
+                "    m = importlib.import_module(mod_name)\n"
+                "    mfile = getattr(m, '__file__', '') or ''\n"
+                "    assert rule0_dir not in mfile, f'{mod_name} shadowed by {mfile}'\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+            return cli_path.name, proc
+
+        with ThreadPoolExecutor(max_workers=min(8, len(cli_files))) as pool:
+            results = list(pool.map(_probe_shadowing, cli_files))
+        for cli_name, proc in results:
+            self.assertEqual(proc.returncode, 0, f"{cli_name}: {proc.stderr}")
+
+    def test_reusable_ci_workflow_bash_logic_executes_submodule_broken_and_pip_modes(self) -> None:
+        import shutil
+        import stat
+
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash not available")
+
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "rule0-ci.yml").read_text(encoding="utf-8")
+        lines = wf_text.splitlines()
+        run_idx = next(i for i, ln in enumerate(lines) if ln.strip() == "run: |")
+        base_indent = len(lines[run_idx]) - len(lines[run_idx].lstrip(" "))
+        script_lines: list[str] = []
+        for ln in lines[run_idx + 1 :]:
+            if ln.strip() and (len(ln) - len(ln.lstrip(" "))) <= base_indent:
+                break
+            script_lines.append(ln[base_indent + 2 :] if len(ln) >= base_indent + 2 else ln.lstrip(" "))
+        script = "\n".join(script_lines) + "\n"
+
+        def _make_stub_bin(bin_dir: Path, log_path: Path) -> None:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            py_stub = bin_dir / "python3"
+            py_stub.write_text(
+                "#!/bin/sh\n"
+                f"echo \"python3 $*\" >> {str(log_path)!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR)
+            rg_stub = bin_dir / "rule0-guard"
+            rg_stub.write_text(
+                "#!/bin/sh\n"
+                f"echo \"rule0-guard $*\" >> {str(log_path)!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            rg_stub.chmod(rg_stub.stat().st_mode | stat.S_IXUSR)
+
+        def _run_wf(repo_dir: Path, bin_dir: Path, *, rule0_dir: str, rule0_ref: str = "v0.16.2") -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "RULE0_DIR": rule0_dir,
+                "RULE0_REF": rule0_ref,
+                "BASE_REF": "HEAD",
+                "PR_BASE_REF": "",
+            }
+            return subprocess.run([bash, "-c", script], cwd=str(repo_dir), env=env, capture_output=True, text=True, check=False, timeout=10.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Case A: submodule present
+            r_sub = base / "sub"
+            (r_sub / ".rule0" / "rule0").mkdir(parents=True)
+            (r_sub / ".rule0" / "rule0" / "guard.py").write_text("# stub\n", encoding="utf-8")
+            b_sub, l_sub = base / "bin_sub", base / "log_sub.txt"
+            _make_stub_bin(b_sub, l_sub)
+            p_sub = _run_wf(r_sub, b_sub, rule0_dir=".rule0")
+            self.assertEqual(p_sub.returncode, 0, p_sub.stderr)
+            calls_sub = l_sub.read_text(encoding="utf-8")
+            self.assertIn("python3 .rule0/rule0/guard.py --repo-root . --check --no-cache", calls_sub)
+            self.assertNotIn("pip install", calls_sub)
+
+            # Case B: broken submodule declared in .gitmodules
+            r_brk = base / "brk"
+            r_brk.mkdir()
+            (r_brk / ".gitmodules").write_text('[submodule ".rule0"]\n\tpath = .rule0\n\turl = https://example.com/r.git\n', encoding="utf-8")
+            b_brk, l_brk = base / "bin_brk", base / "log_brk.txt"
+            _make_stub_bin(b_brk, l_brk)
+            p_brk = _run_wf(r_brk, b_brk, rule0_dir=".rule0")
+            self.assertNotEqual(p_brk.returncode, 0)
+            self.assertIn("missing rule0/guard.py", p_brk.stderr)
+            self.assertFalse(l_brk.exists())
+
+            # Case C: non-submodule pip mode
+            r_pip = base / "pip_mode"
+            r_pip.mkdir()
+            b_pip, l_pip = base / "bin_pip", base / "log_pip.txt"
+            _make_stub_bin(b_pip, l_pip)
+            p_pip = _run_wf(r_pip, b_pip, rule0_dir="", rule0_ref="v0.16.2")
+            self.assertEqual(p_pip.returncode, 0, p_pip.stderr)
+            calls_pip = l_pip.read_text(encoding="utf-8")
+            self.assertIn("pip install --no-cache-dir --quiet git+https://github.com/rwalsh849/rule0.git@v0.16.2", calls_pip)
+            self.assertIn("rule0-guard --repo-root . --check --no-cache", calls_pip)
+
+            # Case D: unsafe RULE0_REF rejected before pip
+            for bad_ref in ("../evil", "-e foo", ""):
+                b_bad, l_bad = base / f"bin_bad_{abs(hash(bad_ref))}", base / f"log_bad_{abs(hash(bad_ref))}.txt"
+                _make_stub_bin(b_bad, l_bad)
+                p_bad = _run_wf(r_pip, b_bad, rule0_dir="", rule0_ref=bad_ref)
+                self.assertNotEqual(p_bad.returncode, 0, bad_ref)
+                self.assertIn("Invalid rule0_ref", p_bad.stderr, bad_ref)
+                self.assertFalse(l_bad.exists(), bad_ref)
+
+    def test_mocked_cli_seam_self_check_catches_unparsed_mock_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_minimal_repo(root)
+            (root / "tests").mkdir()
+            (root / "rule0" / "guard.py").write_text(
+                "import argparse, sys\n"
+                "from pathlib import Path\n"
+                "if __package__ in (None, ''):\n"
+                "    _THIS_DIR = str(Path(__file__).resolve().parent)\n"
+                "    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]\n"
+                "def build_parser():\n    return argparse.ArgumentParser()\n"
+                "def main():\n    build_parser().parse_args()\n    return 0\n",
+                encoding="utf-8",
+            )
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "rule0"\nversion = "0.11.0"\n\n[project.scripts]\nrule0-guard = "rule0.guard:main"\n',
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_seam.py").write_text(
+                "def fake_runner(cmd):\n    return cmd == ['python3', 'guard.py']\n",
+                encoding="utf-8",
+            )
+            viols = self.self_checks.audit_repo(root, None)
+            self.assertTrue(any("[SelfCheckCLISeamTest]" in v and "test_seam.py" in v for v in viols), viols)
 
 
 if __name__ == "__main__":

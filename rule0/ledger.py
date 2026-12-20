@@ -917,7 +917,7 @@ def sync_records_to_mlflow(
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="rule0 Experiment Ledger & Checkpoint Vault CLI")
     parser.add_argument("--ledger", required=True, type=str, help="Path to JSONL experiment ledger")
     parser.add_argument("--verify", action="store_true", help="Verify JSONL syntax, finite floats, and unique run_ids")
@@ -947,7 +947,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=20.0,
         help="Percentage-point threshold for --check-jumps (default: 20.0)",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
 
     ledger_path = Path(args.ledger).resolve()
     exit_code = 0

@@ -1681,7 +1681,7 @@ def query_spec_context(
         include_bodies=include_bodies,
     )
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="rule0 Spec-Driven Iterative Development (SDID) Guard & Index Compiler")
     parser.add_argument("--repo-root", type=str, default=".", help="Target repository root")
     parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json")
@@ -1752,6 +1752,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="With --context-for, also inline Markdown bodies of matched CAP-* and DEC-* files",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.disallow_ambiguous_ownership and not args.check_module_coverage:

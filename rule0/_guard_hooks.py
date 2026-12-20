@@ -13,10 +13,6 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from rule0.config import ProjectConfig, load_config
 
-_DEFAULT_MUTATING_RELEASE_CMD_RE = re.compile(
-    r"\bgit\s+(?:commit|push|merge)\b|\bgh\s+pr\s+(?:merge|create)\b|\bgit\s+rebase\b[^\n;|&]*\bmain\b",
-    re.IGNORECASE,
-)
 _CONSOLIDATION_BRANCH_RE = re.compile(r"(?:^|/)(?:integrate|batch|consolidate|dependabot)", re.IGNORECASE)
 
 _GH_PR_MERGE_VALUE_FLAGS: frozenset[str] = frozenset(
@@ -577,7 +573,7 @@ def classify_release_cmd(
 ) -> Tuple[bool, bool, Path]:
     """Classify a shell command into ``(is_mutating_release, force_full_sweep, audit_root)``."""
     cfg = config if config is not None else load_config(fallback_root)
-    is_mutating = bool(_DEFAULT_MUTATING_RELEASE_CMD_RE.search(cmd_line))
+    is_mutating = False
     force_full = False
     for pat in cfg.rule0.mutating_release_patterns:
         if re.search(pat, cmd_line, re.IGNORECASE):
@@ -615,12 +611,12 @@ def classify_release_cmd(
                     audit_root = seg_dir
                     locked_root = True
             elif subcmd == "merge":
+                is_mutating = True
                 if not is_ff_merge:
-                    is_mutating = True
                     force_full = True
-                    if _is_git_repo_root(seg_dir):
-                        audit_root = seg_dir
-                        locked_root = True
+                if _is_git_repo_root(seg_dir):
+                    audit_root = seg_dir
+                    locked_root = True
             elif subcmd == "rebase":
                 rebase_targets = {"main", "master"}
                 if cfg.worktree.default_branch:
@@ -636,8 +632,9 @@ def classify_release_cmd(
                         audit_root = seg_dir
                         locked_root = True
         elif exe == "gh":
-            if "pr" in tokens and "merge" in tokens:
+            if "pr" in tokens and ("merge" in tokens or "create" in tokens):
                 is_mutating = True
-                force_full = True
+                if "merge" in tokens:
+                    force_full = True
 
     return is_mutating, force_full, audit_root
