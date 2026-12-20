@@ -2,6 +2,30 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.16.2 — Cold-Audit Fixes: Sequential AST Exits, `macro_*`/`weighted_*` P/R/F1, `integrated:train` Blockers, `PreToolUse` `git -C`/`cd`/`--staged` & Cross-Platform Polish
+
+- **Sequential Control-Flow Exit Analysis (`rule0/_guard_ast.py`, `rule0/guard.py` — closes #47):**
+  - Fixed `handler_raises_or_exits()` returning `True` when an early `return`, `yield`, `yield from`, or outer `break`/`continue` preceded a trailing `raise` (while still permitting `break`/`continue` inside inner loops). Bumped `_AST_CACHE_VERSION` to `3`.
+- **Multi-Class `macro_*`/`weighted_*` P/R/F1 Fix & Config Toggle (`rule0/ledger.py`, `rule0/config.py`, `spec/schemas/rule0_config.schema.json`, `rule0/guard.py` — closes #48):**
+  - Skipped harmonic-mean equality checks for non-harmonic aggregations (`macro`, `weighted`, `samples`, `mean`, `avg` prefixes/paths) while preserving finite-number validation on all triples and strict harmonic-mean enforcement on binary/`micro_*`/per-class/`_at_k` triples.
+  - Added `ledger.check_prf1_consistency` (default `true`) so repositories can opt out of automatic ledger P/R/F1 checks in `guard.py --check`.
+- **Queue/Train `integrated:train` Blocker Parity (`rule0/queue.py` — closes #49):**
+  - Updated `_open_blockers()` (used by `list_queue()` and `claim_issue()`) to treat open blockers carrying `integrated:train` as satisfied, matching `_compute_newly_unblocked_on_train()`.
+- **`PreToolUse` `git -C`, `cd`/`pushd` & `--staged` Parity (`rule0/_guard_hooks.py`, `rule0/guard.py` — closes #50):**
+  - Added `_advance_shell_cwd()` tracking `cd`/`pushd` across chained shell segments in both `check_pr_integration_command_guard()` and `classify_release_cmd()`.
+  - Added `classify_diff_guard_mode()` and replaced the raw `_DEFAULT_DIFF_GUARD_CMD_RE` gate so `git -C <dir> commit/push/merge` is always diff-audited, and standalone `git [-C <dir>] commit` audits the staged index (`staged=True`, matching Git's `pre-commit` hook) while `commit -a`/`-am`, `git add && git commit`, `push`, non-`--ff-only` `merge`, and `gh pr create/merge` audit the working tree.
+- **Cross-Platform & Audit Polish (`rule0/queue.py`, `rule0/guard.py`, `rule0/split_audit.py`, `rule0/test_audit.py` — closes #51):**
+  - Added pure-stdlib Windows free-RAM probing (`_probe_windows_free_ram_gb()` via `ctypes.windll.kernel32.GlobalMemoryStatusEx`) to `probe_host_resources()`.
+  - Added `-c core.quotepath=false` to `git diff`, `git status`, and `git ls-files` calls in `rule0/guard.py` so non-ASCII Python paths match properly.
+  - Pre-parsed perceptual hash hex strings once in `rule0/split_audit.py` (with $O(N_{\text{train}} + N_{\text{eval}})$ dict lookup when `max_hamming == 0`, `(a ^ b).bit_count()` otherwise, and single invalid-hex errors).
+  - Updated `rule0/test_audit.py` to detect aliased `subprocess` imports (`import subprocess as sp`, `from subprocess import run as srun`) and scan unittest lifecycle fixtures (`setUp`, `setUpClass`, `tearDown`, `tearDownClass`, `setUpModule`, `tearDownModule`) plus `@pytest.fixture` / `@fixture` functions.
+  - Clarified `Stop` hook single-bounce message wording to reflect that the current diff SHA is recorded for the turn.
+
+### Upgrade Notes
+- **Stricter AST exit check (cache auto-invalidates to version 3):** Handlers containing an early `return`/`yield`/`break`/`continue` before a trailing `raise` are now properly flagged under `[BroadExcept]` / `[SilentSwallower]`.
+- **Drop-in backwards compatible:** `ledger.check_prf1_consistency` defaults to `true`, and `macro_*` / `weighted_*` / `samples_*` / `mean_*` / `avg_*` triples no longer produce false-positive `[LedgerPrecisionRecallF1Mismatch]` failures.
+- **Stricter `PreToolUse` & `test_audit` checks:** `git -C <dir> commit/push/merge` and `cd <dir> && ...` are now audited in `PreToolUse` (standalone `git commit` checks `--staged`, matching `pre-commit`), and `rule0-test-audit --check-static` now scans `setUp`/fixtures and aliased `subprocess` imports.
+
 ## 0.16.1 — Cold-Audit Fixes: `train`/`queue` `--config` Ordering, Stdlib `queue` Shadowing, Non-Submodule CI, Tightened AST Guard & Docs Hygiene
 
 - **CLI Integration & Direct-Script `sys.path` Fixes (`rule0/train.py`, `rule0/queue.py`, `rule0/guard.py`, `scripts/rule0_self_checks.py` — closes #42):**
