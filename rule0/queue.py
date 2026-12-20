@@ -27,7 +27,10 @@ import urllib.parse
 import urllib.request
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
@@ -1194,7 +1197,13 @@ def resolve_issues(
         new_state: Optional[str] = None
         if str(issue.get("state") or "").lower() != "closed":
             new_state = "closed"
-            note = f"Resolved on `main`" + (f" (`{commit[:10]}`)" if commit else "") + (f" via PR #{pr}" if pr else "")
+            if default_branch and default_branch.strip():
+                branch_label = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/")
+            elif base_ref and base_ref.strip():
+                branch_label = base_ref.strip().removeprefix("origin/").removeprefix("refs/heads/")
+            else:
+                branch_label = "main"
+            note = f"Resolved on `{branch_label}`" + (f" (`{commit[:10]}`)" if commit else "") + (f" via PR #{pr}" if pr else "")
             if summary:
                 note += f". {summary}"
             eff_tracker.add_comment(str(num), note)

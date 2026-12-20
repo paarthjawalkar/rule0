@@ -1,0 +1,449 @@
+"""Pure-stdlib Python AST scanning helpers for `rule0.guard`.
+
+Kept separate from `rule0/guard.py` so AST rule tightening stays isolated, readable,
+and under `rule0.max_module_lines`.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+
+from rule0.config import ProjectConfig
+
+RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
+ABS_PATH_RE = re.compile(r"(?i)(?:(?<![A-Za-z0-9_])[A-Z]:\\|/Users/|/home/)")  # rule0-ok: rule0 absolute-path detector regex
+VOCAB_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 '&-]{1,40}$")
+
+# `Popen.__init__` does not accept `timeout=`; check the blocking execution helpers only.
+SUBPROCESS_TIMEOUT_FUNCS: frozenset[str] = frozenset({"run", "call", "check_call", "check_output"})
+
+ERROR_TRACKING_KEYWORDS: Tuple[str, ...] = (
+    "err",
+    "warn",
+    "fail",
+    "bad",
+    "drop",
+    "skip",
+    "miss",
+    "invalid",
+    "corrupt",
+    "reject",
+    "issue",
+    "violat",
+    "status",
+    "ok",
+)
+
+_LOG_OR_HTTP_ATTRS: frozenset[str] = frozenset(
+    {
+        "warning",
+        "warn",
+        "error",
+        "exception",
+        "critical",
+        "debug",
+        "info",
+        "write",
+        "send_error",
+        "send_response",
+        "send_json",
+        "_send_json",
+    }
+)
+
+
+def has_rule0_ok(lines: Sequence[str], lineno: int, extra_linenos: Sequence[int] = ()) -> bool:
+    """Return True when ``lineno``, the preceding line, or any extra line carries `# rule0-ok: <reason>`."""
+    check_nums: Set[int] = {lineno, lineno - 1}
+    check_nums.update(extra_linenos)
+    for ln in check_nums:
+        if 1 <= ln <= len(lines) and RULE0_OK_RE.search(lines[ln - 1]):
+            return True
+    return False
+
+
+def except_type_names(handler: ast.ExceptHandler) -> Set[str]:
+    names: Set[str] = set()
+    if handler.type is None:
+        return names
+
+    def _collect(expr: ast.AST) -> None:
+        if isinstance(expr, ast.Name):
+            names.add(expr.id)
+        elif isinstance(expr, ast.Attribute):
+            parts: List[str] = [expr.attr]
+            cur = expr.value
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if isinstance(cur, ast.Name):
+                parts.append(cur.id)
+            names.add(".".join(reversed(parts)))
+        elif isinstance(expr, ast.Tuple):
+            for elt in expr.elts:
+                _collect(elt)
+
+    _collect(handler.type)
+    return names
+
+
+def is_broad_exception_handler(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    names = except_type_names(handler)
+    return bool(names & {"Exception", "BaseException"})
+
+
+def _walk_no_nested_defs(stmts: Sequence[ast.stmt]) -> Iterator[ast.AST]:
+    stack: List[ast.AST] = list(reversed(stmts))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield cur
+        children = list(ast.iter_child_nodes(cur))
+        if children:
+            stack.extend(reversed(children))
+
+
+def _call_terminates(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    if isinstance(fn, ast.Attribute) and fn.attr in {"exit", "_exit", "abort"}:
+        return True
+    if isinstance(fn, ast.Name) and fn.id in {"exit", "SystemExit"}:
+        return True
+    return False
+
+
+def _may_exit_loop_or_return(stmts: Sequence[ast.stmt]) -> bool:
+    for node in _walk_no_nested_defs(stmts):
+        if isinstance(node, (ast.Return, ast.Break, ast.Continue)):
+            return True
+    return False
+
+
+def _stmt_always_exits(stmt: ast.stmt) -> bool:
+    if isinstance(stmt, ast.Raise):
+        return True
+    if isinstance(stmt, ast.Expr) and _call_terminates(stmt.value):
+        return True
+    if isinstance(stmt, ast.If):
+        return (
+            bool(stmt.body)
+            and bool(stmt.orelse)
+            and _stmts_always_exit(stmt.body)
+            and _stmts_always_exit(stmt.orelse)
+        )
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _stmts_always_exit(stmt.body)
+    if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+        if stmt.finalbody and _stmts_always_exit(stmt.finalbody):
+            return True
+        body_or_else_exits = _stmts_always_exit(stmt.body) or (
+            bool(stmt.orelse) and not _may_exit_loop_or_return(stmt.body) and _stmts_always_exit(stmt.orelse)
+        )
+        return body_or_else_exits and all(_stmts_always_exit(h.body) for h in stmt.handlers)
+    if isinstance(stmt, ast.Match):
+        if not stmt.cases:
+            return False
+        has_catchall = any(
+            case.guard is None and isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None
+            for case in stmt.cases
+        )
+        return has_catchall and all(_stmts_always_exit(case.body) for case in stmt.cases)
+    return False
+
+
+def _stmts_always_exit(stmts: Sequence[ast.stmt]) -> bool:
+    return any(_stmt_always_exits(s) for s in stmts)
+
+
+def handler_raises_or_exits(handler: ast.ExceptHandler) -> bool:
+    """Return True only when every control-flow path out of ``handler.body`` raises or exits."""
+    return _stmts_always_exit(handler.body)
+
+
+def _text_has_error_keyword(text: str) -> bool:
+    low = text.lower()
+    return any(k in low for k in ERROR_TRACKING_KEYWORDS)
+
+
+def handler_records_or_logs(handler: ast.ExceptHandler) -> bool:
+    """Return True when ``handler.body`` visibly logs, returns HTTP error, or records the error."""
+    exc_name = handler.name
+    for node in _walk_no_nested_defs(handler.body):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute):
+                if fn.attr in _LOG_OR_HTTP_ATTRS:
+                    return True
+                if fn.attr in {"append", "add"}:
+                    recv_txt = ast.unparse(fn.value) if hasattr(ast, "unparse") else ""
+                    if _text_has_error_keyword(recv_txt):
+                        return True
+                    if exc_name:
+                        arg_exprs = list(node.args) + [kw.value for kw in node.keywords]
+                        if any(
+                            isinstance(sub, ast.Name) and sub.id == exc_name
+                            for expr in arg_exprs
+                            for sub in ast.walk(expr)
+                        ):
+                            return True
+            elif isinstance(fn, ast.Name) and fn.id in {"print", "warn"}:
+                return True
+        elif isinstance(node, ast.AugAssign):
+            tgt_txt = ast.unparse(node.target) if hasattr(ast, "unparse") else ""
+            if _text_has_error_keyword(tgt_txt):
+                return True
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                txt = ast.unparse(tgt) if hasattr(ast, "unparse") else ""
+                if _text_has_error_keyword(txt):
+                    return True
+    return False
+
+
+def body_preview(handler: ast.ExceptHandler, lines: Sequence[str]) -> str:
+    if not handler.body:
+        return ""
+    ln = getattr(handler.body[0], "lineno", handler.lineno)
+    if 1 <= ln <= len(lines):
+        return lines[ln - 1].strip()[:120]
+    return ""
+
+
+def handler_label(handler: ast.ExceptHandler) -> str:
+    if handler.type is None:
+        return "except:"
+    names = sorted(except_type_names(handler))
+    return f"except ({', '.join(names)}):" if len(names) > 1 else f"except {names[0]}:"
+
+
+def extract_vocab_strings(expr: ast.AST) -> List[str]:
+    if not isinstance(expr, (ast.Set, ast.List, ast.Tuple, ast.Dict)):
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in {"frozenset", "set", "tuple", "list"}
+            and len(expr.args) == 1
+        ):
+            return extract_vocab_strings(expr.args[0])
+        return []
+    elts = list(expr.keys) if isinstance(expr, ast.Dict) else list(expr.elts)
+    words: List[str] = []
+    for elt in elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            val = elt.value.strip()
+            if VOCAB_WORD_RE.match(val):
+                words.append(val)
+    return words
+
+
+def _collect_subprocess_aliases(tree: ast.AST) -> tuple[Set[str], Dict[str, str]]:
+    mod_aliases: Set[str] = set()
+    fn_aliases: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "subprocess":
+                    mod_aliases.add(alias.asname or "subprocess")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in SUBPROCESS_TIMEOUT_FUNCS:
+                    fn_aliases[alias.asname or alias.name] = alias.name
+    return mod_aliases, fn_aliases
+
+
+def scan_python_file(
+    py_path: Path,
+    rel_posix: str,
+    *,
+    in_strict_src: bool,
+    cfg: ProjectConfig,
+    source_override: Optional[str] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Scan a single Python source file for Rule 0 AST findings."""
+    text = (
+        source_override
+        if source_override is not None
+        else py_path.read_text(encoding="utf-8-sig", errors="replace")
+    )
+    lines = text.splitlines()
+    tree = ast.parse(text, filename=rel_posix)
+
+    r0 = cfg.rule0
+    auto_params = set(r0.auto_param_names)
+    data_excs = set(r0.data_corruption_exceptions)
+    broad: List[Dict[str, Any]] = []
+    data_swallow: List[Dict[str, Any]] = []
+    auto_defaults: List[Dict[str, Any]] = []
+    priv_imports: List[Dict[str, Any]] = []
+    hardcoded_paths: List[Dict[str, Any]] = []
+    runtime_airgap: List[Dict[str, Any]] = []
+    inline_vocabs: List[Dict[str, Any]] = []
+    subprocess_timeouts: List[Dict[str, Any]] = []
+
+    parent_map: Dict[ast.AST, ast.AST] = {}
+    for pnode in ast.walk(tree):
+        for child in ast.iter_child_nodes(pnode):
+            parent_map[child] = pnode
+
+    subprocess_mod_aliases, subprocess_fn_aliases = _collect_subprocess_aliases(tree)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            extra_lns = [getattr(stmt, "lineno", node.lineno) for stmt in node.body[:2]]
+            if has_rule0_ok(lines, node.lineno, extra_lns):
+                continue
+            raises_or_exits = handler_raises_or_exits(node)
+            if is_broad_exception_handler(node) and not raises_or_exits:
+                broad.append(
+                    {
+                        "file": rel_posix,
+                        "line": node.lineno,
+                        "handler": handler_label(node),
+                        "body_preview": body_preview(node, lines),
+                    }
+                )
+            exc_names = except_type_names(node)
+            if (exc_names & data_excs) and not raises_or_exits and not handler_records_or_logs(node):
+                data_swallow.append(
+                    {
+                        "file": rel_posix,
+                        "line": node.lineno,
+                        "handler": handler_label(node),
+                        "body_preview": body_preview(node, lines),
+                    }
+                )
+
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            pos_args = list(node.args.posonlyargs) + list(node.args.args)
+            pos_defaults = list(node.args.defaults)
+            offset = len(pos_args) - len(pos_defaults)
+            for idx, default_expr in enumerate(pos_defaults):
+                arg = pos_args[offset + idx]
+                if (
+                    arg.arg in auto_params
+                    and isinstance(default_expr, ast.Constant)
+                    and isinstance(default_expr.value, str)
+                    and default_expr.value.strip().lower() == "auto"
+                    and not has_rule0_ok(lines, getattr(default_expr, "lineno", node.lineno), (node.lineno,))
+                ):
+                    auto_defaults.append(
+                        {
+                            "file": rel_posix,
+                            "line": getattr(default_expr, "lineno", node.lineno),
+                            "func": node.name,
+                            "param": arg.arg,
+                        }
+                    )
+            for kwarg, default_expr in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                if (
+                    default_expr is not None
+                    and kwarg.arg in auto_params
+                    and isinstance(default_expr, ast.Constant)
+                    and isinstance(default_expr.value, str)
+                    and default_expr.value.strip().lower() == "auto"
+                    and not has_rule0_ok(lines, getattr(default_expr, "lineno", node.lineno), (node.lineno,))
+                ):
+                    auto_defaults.append(
+                        {
+                            "file": rel_posix,
+                            "line": getattr(default_expr, "lineno", node.lineno),
+                            "func": node.name,
+                            "param": kwarg.arg,
+                        }
+                    )
+
+        elif isinstance(node, ast.Import):
+            if in_strict_src and not has_rule0_ok(lines, node.lineno):
+                for alias in node.names:
+                    if alias.name == "rule0" or alias.name.startswith("rule0."):
+                        runtime_airgap.append({"file": rel_posix, "line": node.lineno, "stmt": f"import {alias.name}"})
+
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            lvl = int(getattr(node, "level", 0) or 0)
+            disp_mod = ("." * lvl + mod) if lvl > 0 else mod
+            if in_strict_src and lvl == 0 and (mod == "rule0" or mod.startswith("rule0.")) and not has_rule0_ok(lines, node.lineno):
+                runtime_airgap.append({"file": rel_posix, "line": node.lineno, "stmt": f"from {mod} import ..."})
+            if disp_mod and not has_rule0_ok(lines, node.lineno):
+                for alias in node.names:
+                    sym = alias.name
+                    if sym.startswith("_") and not (sym.startswith("__") and sym.endswith("__")):
+                        priv_imports.append(
+                            {
+                                "file": rel_posix,
+                                "line": node.lineno,
+                                "module": disp_mod,
+                                "symbol": sym,
+                            }
+                        )
+
+        elif in_strict_src and isinstance(node, ast.Constant) and isinstance(node.value, str):
+            parent = parent_map.get(node)
+            if isinstance(parent, ast.Expr):
+                continue
+            if ABS_PATH_RE.search(node.value) and not has_rule0_ok(lines, node.lineno):
+                hardcoded_paths.append(
+                    {
+                        "file": rel_posix,
+                        "line": node.lineno,
+                        "literal": node.value[:80],
+                    }
+                )
+
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            val_expr = node.value
+            if val_expr is not None and not has_rule0_ok(lines, node.lineno):
+                words = extract_vocab_strings(val_expr)
+                if len(words) >= r0.inline_vocab_min_items:
+                    target_name = "<expr>"
+                    if isinstance(node, ast.Assign) and node.targets and isinstance(node.targets[0], ast.Name):
+                        target_name = node.targets[0].id
+                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                        target_name = node.target.id
+                    inline_vocabs.append(
+                        {
+                            "file": rel_posix,
+                            "line": node.lineno,
+                            "target": target_name,
+                            "count": len(words),
+                        }
+                    )
+
+        elif isinstance(node, ast.Call):
+            call_label: Optional[str] = None
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in SUBPROCESS_TIMEOUT_FUNCS
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in subprocess_mod_aliases
+            ):
+                call_label = f"subprocess.{node.func.attr}"
+            elif isinstance(node.func, ast.Name) and node.func.id in subprocess_fn_aliases:
+                call_label = f"subprocess.{subprocess_fn_aliases[node.func.id]}"
+            if call_label is not None:
+                has_kwargs_unpack = any(k.arg is None for k in node.keywords)
+                timeout_kw = next((k for k in node.keywords if k.arg == "timeout"), None)
+                missing_timeout = timeout_kw is None or (
+                    isinstance(timeout_kw.value, ast.Constant) and timeout_kw.value.value is None
+                )
+                if not has_kwargs_unpack and missing_timeout and not has_rule0_ok(lines, node.lineno):
+                    subprocess_timeouts.append({"file": rel_posix, "line": node.lineno, "call": call_label})
+
+    return {
+        "broad": broad,
+        "data_swallow": data_swallow,
+        "auto_defaults": auto_defaults,
+        "priv_imports": priv_imports,
+        "hardcoded_paths": hardcoded_paths,
+        "runtime_airgap": runtime_airgap,
+        "inline_vocabs": inline_vocabs,
+        "subprocess_timeouts": subprocess_timeouts,
+    }

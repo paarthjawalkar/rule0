@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -437,6 +438,49 @@ class TestRule0SelfChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(self.self_checks.audit_repo(root, None), [])
+
+    def test_cli_bootstrap_strips_this_dir_and_prevents_stdlib_queue_shadowing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_minimal_repo(root)
+            (root / "rule0" / "guard.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "if __package__ in (None, ''):\n"
+                "    _THIS_ROOT = str(Path(__file__).resolve().parent.parent)\n"
+                "    sys.path.insert(0, _THIS_ROOT)\n"
+                "from rule0.config import load_config\n"
+                "import argparse\n"
+                "def main():\n    argparse.ArgumentParser()\n    return 0\n",
+                encoding="utf-8",
+            )
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "rule0"\nversion = "0.11.0"\n\n[project.scripts]\nrule0-guard = "rule0.guard:main"\n',
+                encoding="utf-8",
+            )
+            viols = self.self_checks.audit_repo(root, None)
+            self.assertTrue(any("[SelfCheckCLIBootstrap]" in v and "guard.py" in v for v in viols), viols)
+
+        # Live check: executing rule0/guard.py directly as a script must NOT leave rule0/ shadowing stdlib queue
+        probe = (
+            "import runpy, sys, queue; "
+            "assert hasattr(queue, 'SimpleQueue'); "
+            "sys.argv = ['rule0/guard.py', '--help']; "
+            "sys.path.insert(0, 'rule0'); "
+            "ns = runpy.run_path('rule0/guard.py', run_name='__not_main__'); "
+            "import importlib; sys.modules.pop('queue', None); "
+            "q2 = importlib.import_module('queue'); "
+            "assert hasattr(q2, 'SimpleQueue'), q2.__file__"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

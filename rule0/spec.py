@@ -25,7 +25,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 sys.dont_write_bytecode = True
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
@@ -129,7 +132,6 @@ TYPED_EVIDENCE_PREFIXES: Tuple[str, ...] = (
 _ISSUE_OR_PR_REF_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#?([1-9][0-9]*)$")
 _TICKET_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
-_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:")
 
 CAP_REQUIRED_FRONTMATTER_KEYS: Tuple[str, ...] = (
     "id",
@@ -178,8 +180,6 @@ NODE_REQUIRED_KEYS: Tuple[str, ...] = (
     "capabilities",
 )
 
-
-_HASH_DIGITS_RE = re.compile(r"^#[0-9]+$")
 
 def _validate_system_graph(
     spec_path: Path,

@@ -153,7 +153,8 @@
         "35",
         "38",
         "39",
-        "4"
+        "4",
+        "44"
       ],
       "source_prs": [
         "15",
@@ -219,7 +220,7 @@
       ],
       "status": "active",
       "tier": "data",
-      "title": "Append-Only Experiment Ledger & Tamper-Evident Checkpoint Vault"
+      "title": "Append-Only Experiment Ledger & Integrity-Checked Checkpoint Vault"
     },
     {
       "contracts": [
@@ -300,7 +301,7 @@
     "spec/contracts/CONTRACT-002-release-and-upgrade.md"
   ],
   "coverage": {
-    "issue_count": 12,
+    "issue_count": 13,
     "issues": {
       "13": {
         "capabilities": [
@@ -373,6 +374,12 @@
           "CAP-001",
           "CAP-002",
           "CAP-003"
+        ],
+        "decisions": []
+      },
+      "44": {
+        "capabilities": [
+          "CAP-002"
         ],
         "decisions": []
       },
@@ -484,6 +491,7 @@
       "38",
       "39",
       "4",
+      "44",
       "6"
     ],
     "source_prs": [
@@ -764,7 +772,7 @@
         "rule0/split_audit.py"
       ],
       "name": "Experiment Ledger & Checkpoint Vault",
-      "purpose": "Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and tamper-evident SHA-256 checkpoint vaults with zero internal dependencies.",
+      "purpose": "Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and SHA-256 integrity-checked checkpoint vaults with zero internal dependencies.",
       "tier": "data"
     },
     {

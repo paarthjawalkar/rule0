@@ -20,7 +20,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
@@ -181,7 +184,11 @@ def load_protected_conversation_workspaces(
     *,
     allow_missing_db: bool = False,
 ) -> Tuple[Set[str], Set[str]]:
-    """Optionally inspect a harness's read-only conversation DB to protect active/pinned worktrees."""
+    """Opt-in Antigravity conversation-DB reader activated only when ``worktree.harness_state_dir`` is configured.
+
+    Inspects ``conversation_summaries.db`` read-only to protect active/pinned worktrees from teardown.
+    Returns ``(set(), set())`` when ``state_dir`` is ``None`` or does not exist.
+    """
     if state_dir is None or not state_dir.exists():
         return set(), set()
     db_path = state_dir / "conversation_summaries.db"

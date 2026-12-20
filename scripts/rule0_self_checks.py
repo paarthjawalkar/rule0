@@ -691,10 +691,15 @@ def _check_cli_script_sys_path_bootstrap(root: Path, violations: List[str]) -> N
             or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("rule0"))
             for node in tree.body
         )
-        if imports_rule0 and "if __package__ in (None," not in source:
+        if imports_rule0 and (
+            "if __package__ in (None," not in source
+            or "_THIS_DIR" not in source
+            or "sys.path[:]" not in source
+        ):
             violations.append(
                 f"[SelfCheckCLIBootstrap] CLI module `rule0/{py_file.name}` imports `rule0.*` at top level "
-                "without `if __package__ in (None, \"\"):` sys.path bootstrap for direct script execution"
+                "without `if __package__ in (None, \"\"):` sys.path bootstrap stripping `_THIS_DIR` "
+                "(prevents `rule0/queue.py` from shadowing stdlib `queue`)"
             )
 
 

@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `config_core` | Fail-Closed Config Core | `core` | - | ledger_engine, spec_engine, guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-001 | Load and strictly validate `.agents/rule0.json` / `.rule0.json` manifests into immutable typed dataclasses, and provide the zero-dependency Python 3.9->3.12 hook re-exec bootstrap (`rule0/hook_python.py`). |
 | `guard_engine` | Rule 0 AST/Diff Guard & Advisor | `service` | config_core, spec_engine, ledger_engine | queue_tracker, train_engine, worktree_runtime | CAP-002 | Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, unit-test timing bloat & inefficiency audits (`rule0/test_audit.py`), external check commands, lifecycle hooks, and read-only `--advise` discovery. |
-| `ledger_engine` | Experiment Ledger & Checkpoint Vault | `data` | - | config_core, spec_engine, guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-004 | Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and tamper-evident SHA-256 checkpoint vaults with zero internal dependencies. |
+| `ledger_engine` | Experiment Ledger & Checkpoint Vault | `data` | - | config_core, spec_engine, guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-004 | Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and SHA-256 integrity-checked checkpoint vaults with zero internal dependencies. |
 | `queue_tracker` | Pluggable Issue Tracker & Work Queue | `service` | config_core | guard_engine, spec_engine, ledger_engine, train_engine, worktree_runtime | CAP-005 | Coordinate parallel local and remote workers using normalized issue records, target-file overlap locking, `blocked_by` DAG enforcement, and pluggable GitHub/local/custom backends. |
 | `spec_engine` | SDID Clean-Room Spec Engine | `domain` | config_core, ledger_engine | guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-003 | Validate 5-layer clean-room `spec/` repositories plus optional Layer 6 Hazard / FMEA registries (`spec/hazards/HAZ-*.md`), compile deterministic indexes, enforce architectural import boundaries and module coverage, and retrieve minimal `--context-for` subgraphs. |
 | `train_engine` | Rolling Integration Train | `service` | config_core | guard_engine, spec_engine, ledger_engine, queue_tracker, worktree_runtime | CAP-006 | Run safe `--no-ff` integration train sweeps against a configured integration branch with drift-cap enforcement, validation gates, and automatic rollback on failure. |
@@ -29,7 +29,7 @@
 | `CAP-001` | Fail-Closed Config & Manifest Validation | `active` | `config_core` | `core` | spec/schemas/rule0_config.schema.json | DEC-001, DEC-002, DEC-004, DEC-006 | spec/contracts/CONTRACT-001-plugin-security.md |
 | `CAP-002` | Rule 0 AST/Diff Guard, Air-Gap & Non-Intrusive Advisor | `active` | `guard_engine` | `service` | spec/schemas/rule0_config.schema.json | DEC-001, DEC-002, DEC-003, DEC-004, DEC-005, DEC-006 | spec/contracts/CONTRACT-001-plugin-security.md, spec/contracts/CONTRACT-002-release-and-upgrade.md |
 | `CAP-003` | Clean-Room SDID Validator, Compiler & Surgical Context Retrieval | `active` | `spec_engine` | `domain` | spec/schemas/rule0_config.schema.json | DEC-001, DEC-002, DEC-004, DEC-005 | - |
-| `CAP-004` | Append-Only Experiment Ledger & Tamper-Evident Checkpoint Vault | `active` | `ledger_engine` | `data` | - | DEC-001, DEC-004 | - |
+| `CAP-004` | Append-Only Experiment Ledger & Integrity-Checked Checkpoint Vault | `active` | `ledger_engine` | `data` | - | DEC-001, DEC-004 | - |
 | `CAP-005` | Pluggable Multi-Worker Issue Tracker & Work Queue | `active` | `queue_tracker` | `service` | spec/schemas/issue_record.schema.json, spec/schemas/rule0_config.schema.json | DEC-001, DEC-004, DEC-006 | spec/contracts/CONTRACT-001-plugin-security.md |
 | `CAP-006` | Rolling `--no-ff` Integration Train Orchestrator | `active` | `train_engine` | `service` | spec/schemas/rule0_config.schema.json | DEC-001, DEC-004 | - |
 | `CAP-007` | Safe Worktree Lifecycle & Session Bootstrap | `active` | `worktree_runtime` | `runtime` | spec/schemas/rule0_config.schema.json | DEC-001, DEC-004, DEC-006 | spec/contracts/CONTRACT-002-release-and-upgrade.md |
@@ -90,6 +90,7 @@
 | `issue` | `38` | CAP-002, CAP-003 | - |
 | `issue` | `39` | CAP-002, CAP-003 | - |
 | `issue` | `4` | CAP-001, CAP-002, CAP-003 | - |
+| `issue` | `44` | CAP-002 | - |
 | `issue` | `6` | CAP-003 | - |
 | `pr` | `1` | CAP-007 | - |
 | `pr` | `10` | CAP-003 | - |

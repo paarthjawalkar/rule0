@@ -20,7 +20,10 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
@@ -166,8 +169,9 @@ def bootstrap_worktree_session(
     main_repo: Optional[Path] = None,
     config: Optional[ProjectConfig] = None,
     fetch: bool = True,
+    output_format: str = "auto",
 ) -> Dict[str, Any]:
-    """Run fail-safe session bootstrap and return `{injectSteps: [...], summary: ...}`."""
+    """Run fail-safe session bootstrap and return JSON payload (`plain` or Antigravity `injectSteps`+`summary`)."""
     wt_dir = _resolve_workspace_dir(payload)
     if not (wt_dir / ".git").exists():
         return {}
@@ -226,6 +230,16 @@ def bootstrap_worktree_session(
         if os.environ.get(wcfg.remote_sandbox_env_marker, "").strip():
             msg += f"\n{wcfg.remote_sandbox_escalation_note}"
 
+    if output_format == "plain":
+        return {
+            "summary": msg,
+            "repo": cfg.repo_name,
+            "path": wt_dir.as_posix(),
+            "branch": branch_name or "",
+            "head_sha": head_sha or "",
+            "git_action": git_action,
+            "init_action": init_action,
+        }
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}], "summary": msg}
 
 
@@ -236,6 +250,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo-root", type=str, default=None, help="Target repository or worktree root.")
     parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json.")
     parser.add_argument("--no-fetch", action="store_true", help="Skip `git fetch origin`.")
+    parser.add_argument(
+        "--format",
+        choices=("auto", "plain", "antigravity"),
+        default="auto",
+        help="JSON output shape: 'auto'/'antigravity' emits injectSteps+summary; 'plain' emits vendor-neutral fields only.",
+    )
     return parser
 
 
@@ -254,6 +274,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     payload: Dict[str, Any] = json.loads(raw) if raw.strip() else {}
     explicit_root = Path(args.repo_root).resolve() if args.repo_root else None
     if explicit_root is not None:
+        payload = dict(payload)
+        payload["workspacePaths"] = [str(explicit_root)]
         payload["cwd"] = str(explicit_root)
     explicit_cfg = (
         load_config(
@@ -263,7 +285,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.config
         else None
     )
-    result = bootstrap_worktree_session(payload, config=explicit_cfg, fetch=not args.no_fetch)
+    result = bootstrap_worktree_session(
+        payload,
+        config=explicit_cfg,
+        fetch=not args.no_fetch,
+        output_format=args.format,
+    )
     sys.stdout.write(json.dumps(result) + "\n")
     sys.stdout.flush()
     return 0

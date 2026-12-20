@@ -81,7 +81,9 @@ pip install "git+https://github.com/rwalsh849/rule0.git@v0.16.0"
 uvx --from "git+https://github.com/rwalsh849/rule0.git@v0.16.0" rule0-guard --repo-root . --check
 ```
 
-*(Note: `pip` / `uvx` installs the pure-stdlib Python CLIs only; Markdown `standards/`, `skills/`, portable Git hooks, and local submodule CI still live in `.rule0/`, though you can call the hosted CI workflow directly via `uses: rwalsh849/rule0/.github/workflows/rule0-ci.yml@v0.16.0`.)*
+*(Note: `pip` / `uvx` installs the pure-stdlib Python CLIs only; Markdown `standards/`, `skills/`, and portable Git hooks still come from mounting `.rule0/`. To call the hosted CI workflow without a submodule, pass `rule0_path: ""` and optionally `rule0_ref: v0.16.0`.)*
+
+*(Language scope: built-in AST rules in `rule0/guard.py` target Python source trees; polyglot repositories enforce language-native rules via `extra_check_commands` such as `tsc`/`eslint`/`clippy`, `spec.source_extensions`, and `rule0-test-audit --junit-xml`. In Antigravity, the optional `Stop` hook is a single-bounce nudge to avoid infinite loops — portable Git hooks and CI remain the airtight gates.)*
 
 See [`HARNESS_INTEGRATION.md`](HARNESS_INTEGRATION.md) for harness-specific wiring (Antigravity, Devin, Codex, Claude Code, Cursor, GitHub Actions CI) and [`examples/`](examples/) for starter `.agents/rule0.json` manifests.
 

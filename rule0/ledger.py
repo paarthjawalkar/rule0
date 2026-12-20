@@ -23,7 +23,10 @@ import tempfile
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 if __package__ in (None, ""):
+    _THIS_DIR = str(Path(__file__).resolve().parent)
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
+    # Remove script directory so modules like `rule0/queue.py` cannot shadow stdlib `queue`.
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _THIS_DIR]
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
@@ -471,7 +474,11 @@ def lock_checkpoint(
     repo_root: Path,
     vault_root: Path,
 ) -> Dict[str, Any]:
-    """Create an immutable tamper-evident checkpoint lock and copy verified artifacts read-only to ``vault_root``."""
+    """Create an immutable integrity-checked checkpoint lock and copy verified artifacts read-only to ``vault_root``.
+
+    Uses unkeyed SHA-256 checksums to detect accidental edits or file corruption (not cryptographic
+    anti-tamper against an actor that recomputes the manifest hash).
+    """
     if not _LOCK_ID_RE.match(lock_id):
         raise ValueError(f"Invalid lock_id {lock_id!r}; must match {_LOCK_ID_RE.pattern}")
     if not artifact_relpaths:
@@ -598,7 +605,7 @@ def verify_locked_checkpoints(
     ledger_filename: Optional[str] = None,
     require_vault_files: bool = False,
 ) -> Dict[str, Any]:
-    """Verify tamper-evident content hashes, ledger run linkage, and vaulted read-only copies."""
+    """Verify SHA-256 integrity checksums, ledger run linkage, and vaulted read-only copies."""
     lock_path = Path(bench_dir) / LOCKED_CHECKPOINTS_FILENAME
     if not lock_path.is_file():
         return {"ok": True, "lock_count": 0, "issues": []}
@@ -916,7 +923,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--check-split-audit",
         action="store_true",
-        help="Verify promoted runs carry valid tamper-sealed split_audit blocks",
+        help="Verify promoted runs carry valid SHA-256 integrity-checked split_audit blocks",
     )
     parser.add_argument(
         "--legacy-run-id",

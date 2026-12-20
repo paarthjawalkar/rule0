@@ -1808,6 +1808,32 @@ class TestSpecGuard(unittest.TestCase):
             self.assertIn("verification_test does not exist", joined)
             self.assertIn("requires non-empty 'tracking_issues'", joined)
 
+    def test_spec_graph_imports_rule0_ok_requires_reason_and_is_case_insensitive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_valid_spec_fixture(root)
+            (root / "src" / "app").mkdir(parents=True, exist_ok=True)
+            (root / "src" / "eval").mkdir(parents=True, exist_ok=True)
+            (root / "src" / "app" / "empty_reason.py").write_text(
+                "import src.eval.metrics  # rule0-ok:\n", encoding="utf-8"
+            )
+            (root / "src" / "app" / "with_reason.py").write_text(
+                "import src.eval.metrics  # RULE0-OK: approved boundary test\n", encoding="utf-8"
+            )
+            gpath = root / "spec" / "architecture" / "system_graph.json"
+            gdoc = json.loads(gpath.read_text(encoding="utf-8"))
+            for node in gdoc["nodes"]:
+                if node["id"] == "core_kernel":
+                    node["module_globs"] = ["src/app/**"]
+                    node["forbidden_deps"] = ["edge_adapter"]
+                elif node["id"] == "edge_adapter":
+                    node["module_globs"] = ["src/eval/**"]
+            gpath.write_text(json.dumps(gdoc, indent=2), encoding="utf-8")
+
+            viols = audit_spec_graph_imports(root)
+            self.assertTrue(any("empty_reason.py" in v for v in viols), viols)
+            self.assertFalse(any("with_reason.py" in v for v in viols), viols)
+
 
 if __name__ == "__main__":
     unittest.main()

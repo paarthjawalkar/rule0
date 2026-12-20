@@ -1009,6 +1009,34 @@ class TestReferenceTrackerTemplates(unittest.TestCase):
         unlocked = _compute_newly_unblocked_on_train(_FakeTracker(), {"10", "11"})
         self.assertEqual([u["number"] for u in unlocked], [12])
 
+    def test_resolve_issues_uses_default_branch_in_comment(self) -> None:
+        from rule0.queue import resolve_issues
+
+        comments: list[tuple[str, str]] = []
+
+        class _FakeTracker:
+            def get_issue(self, issue_id: str):
+                return {"number": 5, "state": "open", "labels": ["greenlit:cloud"]}
+
+            def add_comment(self, issue_id: str, body: str):
+                comments.append((issue_id, body))
+
+            def update_issue(self, issue_id: str, *, labels=None, state=None):
+                return {}
+
+        res = resolve_issues(
+            "o/r",
+            "tok",
+            issue_numbers=["5"],
+            commit="abcdef123456",
+            pr=7,
+            default_branch="master",
+            tracker=_FakeTracker(),
+        )
+        self.assertEqual(res["resolved"], [5])
+        self.assertEqual(len(comments), 1)
+        self.assertIn("Resolved on `master` (`abcdef1234`) via PR #7", comments[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

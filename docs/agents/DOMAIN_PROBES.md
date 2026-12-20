@@ -32,11 +32,11 @@
 - **Read-only check & sibling surfaces:** Before tagging any minor or major release (or public release with surface changes), dispatch a zero-backstory read-only research subagent across the full repository using `skills/looking-for-trouble/SKILL.md` and this file.
 - **Fail criterion:** Any unaddressed `P0`/`P1` bug, self-contradiction between `spec/`, docs, and code, or security anti-pattern remains untriaged before release tagging.
 
-## Probe 6 — Submodule Mount, `src/`-Layout, Merge-Base, Pagination & Tamper-Seal Read Paths
+## Probe 6 — Submodule Mount, `src/`-Layout, Merge-Base, Pagination & Integrity-Hash Read Paths
 - **Failure class:** Code that passes inside `rule0`'s own standalone repo but breaks when consumed as `<consumer>/.rule0/`, in PEP 517 `src/`-layout / `backend/`-rooted repos, on PR branches behind `main`, on APIs with `> 100` items, or skips integrity-hash verification on read/gate paths.
 - **Origin:** Issue #28 (`hook_python.py`, `src/`-layout imports, `merge-base` diffs, label pagination) and Issue #30 pre-release cold audit (`verify_split_audit_block` allowing omitted `audit_sha256`, `verify_eval_against_locked_checkpoint` / `split_audit.py` skipping `content_sha256`).
 - **Read-only check & sibling surfaces:** Sweep `rule0/hook_python.py`, `rule0/spec.py`, `rule0/guard.py`, `rule0/queue.py`, `rule0/ledger.py`, `rule0/split_audit.py`, `rule0/bootstrap.py`, and `examples/trackers/*.py` for `Path(__file__).parent.parent`, repo-relative-only import resolution, raw `git diff <base_ref>`, unpaginated endpoints, and any read/CLI path touching `audit_sha256` / `content_sha256` without failing closed on missing, `null`, or mismatched hashes.
-- **Fail criterion:** Any path lookup breaks under `.rule0/` mounting, any `forbidden_deps` check misses `src/`/`backend/` absolute imports, any diff guard flags untouched commits from `main`, any list endpoint truncates silently at page 1, or any tamper-seal hash field can be omitted/`null`/altered without failing closed.
+- **Fail criterion:** Any path lookup breaks under `.rule0/` mounting, any `forbidden_deps` check misses `src/`/`backend/` absolute imports, any diff guard flags untouched commits from `main`, any list endpoint truncates silently at page 1, or any SHA-256 integrity-checksum field (`audit_sha256` / `content_sha256`) can be omitted/`null`/altered without failing closed.
 
 ## Probe 7 — Unit Test Timing Bloat & Suite Inefficiency
 - **Failure class:** Test suites silently accumulating slow outlier tests, sequential subprocess startup loops, sleep/polling waits, redundant per-test Git/temp-repo setup, or missing timing budgets.

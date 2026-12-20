@@ -22,7 +22,7 @@
       "id": "ledger_engine",
       "name": "Experiment Ledger & Checkpoint Vault",
       "tier": "data",
-      "purpose": "Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and tamper-evident SHA-256 checkpoint vaults with zero internal dependencies.",
+      "purpose": "Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and SHA-256 integrity-checked checkpoint vaults with zero internal dependencies.",
       "depends_on": [],
       "forbidden_deps": [
         "config_core",

@@ -20,7 +20,7 @@ from rule0._spec_yaml import (
 )
 from rule0.config import ProjectConfig, load_config
 
-_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:")
+_RULE0_OK_RE = re.compile(r"#\s*rule0-ok\s*:\s*\S+", re.IGNORECASE)
 
 HAZARD_SEVERITY_ORDER: Dict[str, int] = {
     "critical": 0,
