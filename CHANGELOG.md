@@ -2,6 +2,29 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.15.0 — Unit-Test Timing Audit (`rule0-test-audit`), CLI Ergonomics & Release-Time Self-Checks
+
+- **Unit-Test Timing Bloat & Inefficiency Checker (`rule0/test_audit.py`, `rule0-test-audit` — closes #35):**
+  - Added pure-stdlib `run_unittest_timed()`, `parse_junit_xml()` (supporting `<testsuites>`/`<testsuite>` from `pytest`, Vitest, Jest, Go, Cargo, failing closed on missing files, malformed XML, or non-finite/negative durations), `load_timing_baseline()` / atomic `write_timing_baseline()`, `evaluate_timing_budgets()`, `audit_test_files_static()` (`[TestSleepCall]`, `[TestWaitPollingLoop]`, `[TestSubprocessLoop]`, `[TestExcessiveSubprocesses]`, honoring `# rule0-ok: <reason>`), and `rule0-test-audit` CLI with `--json`.
+  - Added typed fail-closed `TestAuditConfig` (`test_audit` in `rule0/config.py` and `spec/schemas/rule0_config.schema.json`), `test_timing_audit` recommendation in `rule0/guard.py --advise`, Probe 7 in `docs/agents/DOMAIN_PROBES.md`, and dogfooded `rule0-test-audit` in `.agents/rule0.json` and `.github/workflows/ci.yml`.
+  - Parallelized CLI `--help` subprocess checks in `tests/test_self_checks.py` with `ThreadPoolExecutor` and stripped `rule0/` from `sys.path` in `rule0/test_audit.py`'s direct-script bootstrap so `rule0/queue.py` cannot shadow stdlib `queue`.
+- **CLI Ergonomics, Default-Branch & Air-Gap Fixes (`rule0/bootstrap.py`, `rule0/guard.py`, `rule0/worktree.py`, `rule0/ledger.py`, `rule0/train.py`, `rule0/queue.py`, `enforcement/git-hooks/pre-commit` — closes #33):**
+  - Added `argparse` (`--repo-root`, `--config`, `--no-fetch`, `-h/--help`) to `rule0/bootstrap.py`.
+  - Made `rule0/guard.py` print help and exit `0` when invoked with no flags on an interactive TTY, extended `_check_dockerignore_airgap()` to detect nested/named Dockerfiles (`Dockerfile`, `Dockerfile.*`, pruning `skip_dirs`), ran `audit_ledger_prf1()` on discovered ledgers even when `ledger.require_split_audit_for_promoted` is `false`, added `--staged` to `--check-diff` (used by `enforcement/git-hooks/pre-commit`), and rejected mutually exclusive `--staged` + `--base-ref`.
+  - Resolved default upstream branches (`origin/<worktree.default_branch>` → `origin/HEAD` → `origin/main` → `origin/master`) in `rule0/worktree.py` (`--merge-target` default `None`) and `rule0/guard.py` (`_resolve_upstream_default_ref()` with `timeout=5.0` hook timeouts), and removed residual hardcoded `origin/main` defaults in `rule0/bootstrap.py`, `rule0/train.py`, and `rule0/queue.py`.
+  - Exposed `--check-split-audit`, repeatable `--legacy-run-id`, `--check-jumps`, and `--jump-threshold-pp` (default `20.0`) on `rule0/ledger.py`.
+- **Release-Time Self-Checks & Section 7 Pre-Release Cold Audit (`scripts/rule0_self_checks.py`, `tests/test_self_checks.py`):**
+  - Added `[SelfCheckCLIHelp]` (every public `rule0/*.py` defining `main()` uses `argparse`), `[SelfCheckDefaultBranch]` (flags bare `"origin/main"` literals outside fallback chains), and dynamic AST discovery for subprocess `--help` tests (eliminating hardcoded CLI lists).
+  - Pre-Release Zero-Context Cold Audit caught and fixed **0 P0 + 6 P1 + 5 P2** items prior to release: prevented `--write-baseline` from poisoning baselines on failing runs, failed closed on non-existent `test_dirs` and missing configured `test_audit.baseline_path`, added `TestAuditConfig` and `exclusiveMinimum` checks to `_check_config_schema_parity`, aligned `rule0-ledger` `--check-split-audit` help text and `--jump-threshold-pp` default (`20.0`), wired `cfg.worktree.default_branch` + `timeout=5.0` into `_resolve_upstream_default_ref()`, fixed nested `<testsuite>` double-counting in `parse_junit_xml()`, saved/restored `sys.path` in `run_unittest_timed()`, rejected empty-after-strip `worktree.default_branch` (e.g. `"origin/"`), used `tempfile.mkstemp` with cleanup in `write_timing_baseline()`, and rejected mutually exclusive `--staged` + `--base-ref`.
+
+### Upgrade Notes
+- **Opt-in `rule0-test-audit`:** New `test_audit` config section in `.agents/rule0.json` is optional with non-breaking defaults (`max_total_seconds: null`, `max_test_seconds: null`). Add budgets and wire `rule0-test-audit` (`--run-unittest` or polyglot `--junit-xml`) in CI to enforce suite/per-test limits and static inefficiency checks.
+- **Pre-commit staged diff:** `enforcement/git-hooks/pre-commit` now runs `--check --check-diff --staged`, so partial staging (`git add -p`) is no longer blocked by unstaged working-tree WIP edits.
+- **Standalone ledger P/R/F1 check:** `rule0/guard.py --check` now runs `audit_ledger_prf1()` on any discovered ledger file even when `ledger.require_split_audit_for_promoted` is `false`. If a consumer repo has a legacy ledger with mismatched P/R/F1 triples under the same prefix/suffix, rename those metrics distinctly.
+- **Default-branch merge target:** `rule0/worktree.py --merge-target` now defaults to `None`, resolving `origin/<worktree.default_branch>` → `origin/HEAD` → `origin/main` → `origin/master` automatically instead of assuming `origin/main`.
+- **Stricter config & hook behavior:** `worktree.default_branch` now rejects values that strip to empty (such as `"origin/"` or `"refs/heads/"`), `rule0/guard.py --check-diff` rejects combining `--staged` and `--base-ref`, and `rule0-test-audit` fails closed on missing `test_dirs`, missing configured `baseline_path`, and refuses to write baselines on failing/empty runs.
+- **New console script:** `rule0-test-audit` (`rule0.test_audit:main`) is now installed by `pyproject.toml` and runnable directly via `python3 .rule0/rule0/test_audit.py`.
+
 ## 0.14.0 — Split-Leakage Audit Gate, Checkpoint `train_groups` Vault & Ratcheted Ledger Provenance
 
 - **Reusable Split-Leakage Audit Engine & CLI (`rule0/split_audit.py`, `rule0-split-audit` — closes #30):**
