@@ -821,12 +821,23 @@ def restore_locked_checkpoint(
     entry = next((lk for lk in locks if str(lk.get("lock_id") or "") == lock_id), None)
     if entry is None:
         raise ValueError(f"Unknown lock_id {lock_id!r} in {bench_dir}")
+    expected_hash = str(entry.get("content_sha256") or "")
+    actual_hash = compute_canonical_json_sha256(_lock_payload_for_hash(entry))
+    if not expected_hash or expected_hash != actual_hash:
+        raise ValueError(f"Checkpoint lock {lock_id!r}: content_sha256 missing or mismatch (manifest tampered)")
     root_res = Path(repo_root).resolve()
-    vault_dir = Path(vault_root).resolve() / lock_id
+    vault_dir = (Path(vault_root).resolve() / lock_id).resolve()
     specs = list(entry.get("artifacts", ())) + (list(entry.get("code_files", ())) if restore_code else [])
     restored: List[str] = []
     for spec in specs:
-        src = vault_dir / spec["vault_relpath"]
+        raw_vrel = str(spec["vault_relpath"]).replace("\\", "/").strip()
+        if not raw_vrel or Path(raw_vrel).is_absolute():
+            raise ValueError(f"Unsafe vault_relpath {raw_vrel!r} for lock {lock_id!r}")
+        src = (vault_dir / raw_vrel).resolve()
+        try:
+            src.relative_to(vault_dir)
+        except ValueError as exc:
+            raise ValueError(f"vault_relpath {raw_vrel!r} escapes vault_dir {vault_dir}") from exc
         if not src.is_file():
             raise FileNotFoundError(f"Missing vaulted file for {lock_id!r}: {src}")
         if compute_file_sha256(src) != spec["sha256"]:
@@ -838,6 +849,81 @@ def restore_locked_checkpoint(
         os.chmod(dst, stat.S_IWRITE | stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
         restored.append(rel)
     return restored
+
+
+def _md_escape(val: Any) -> str:
+    return str(val).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def render_ledger_markdown(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    title: str = "Experiment Ledger",
+) -> str:
+    """Render deterministic Markdown summary table for append-only experiment ledger rows."""
+    sorted_rows = sorted(
+        rows,
+        key=lambda r: (str(r.get("timestamp_utc") or ""), str(r.get("run_id") or "")),
+    )
+    lines: List[str] = [
+        f"# {_md_escape(title)}",
+        "",
+        f"Total runs: `{len(sorted_rows)}`",
+        "",
+        "| run_id | status | timestamp_utc | metrics | git | split_audit |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for row in sorted_rows:
+        run_id = _md_escape(row.get("run_id") or "-")
+        status = _md_escape(row.get("status") or "-")
+        ts = _md_escape(row.get("timestamp_utc") or "-")
+        flat_metrics = flatten_numeric_metrics(row.get("metrics") or {})
+        metric_str = (
+            ", ".join(f"{k}={flat_metrics[k]:.4g}" for k in sorted(flat_metrics)[:8])
+            if flat_metrics
+            else "-"
+        )
+        git_info = row.get("git")
+        if isinstance(git_info, Mapping) and git_info.get("commit"):
+            dirty_suffix = " (dirty)" if git_info.get("dirty") else ""
+            git_str = f"`{str(git_info['commit'])[:10]}`{dirty_suffix}"
+        else:
+            git_str = "-"
+        sa = row.get("split_audit")
+        if isinstance(sa, Mapping):
+            sa_str = "verified" if sa.get("zero_leakage_verified") else "failed"
+        else:
+            sa_str = "-"
+        lines.append(
+            f"| `{run_id}` | `{status}` | {_md_escape(ts)} | {_md_escape(metric_str)} | {_md_escape(git_str)} | {_md_escape(sa_str)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_ledger_markdown(
+    ledger_path: Path,
+    markdown_path: Path,
+    *,
+    title: str = "Experiment Ledger",
+) -> Path:
+    """Atomically render and write a deterministic Markdown summary of ``ledger_path``."""
+    rows = load_ledger_entries(Path(ledger_path))
+    content = render_ledger_markdown(rows, title=title)
+    out = Path(markdown_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out)
+    except OSError:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return out
 
 
 def sanitize_mlflow_key(raw_key: str) -> str:
@@ -947,6 +1033,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=20.0,
         help="Percentage-point threshold for --check-jumps (default: 20.0)",
     )
+    parser.add_argument(
+        "--render-markdown",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Atomically render deterministic Markdown summary of --ledger to PATH",
+    )
     return parser
 
 
@@ -983,6 +1076,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.check_jumps:
         advisories = detect_suspicious_metric_jumps(ledger_path, jump_threshold_pp=args.jump_threshold_pp)
         print(json.dumps({"advisory_count": len(advisories), "advisories": advisories}, indent=2))
+    if args.render_markdown:
+        written = write_ledger_markdown(ledger_path, Path(args.render_markdown))
+        print(f"Rendered ledger Markdown summary: {written}")
     return exit_code
 
 

@@ -1173,6 +1173,55 @@ class TestReferenceTrackerTemplates(unittest.TestCase):
                     with self.assertRaises(WorkQueueError, msg=f"{name}: #{it['number']}"):
                         claim_issue("o/r", cfg, "tok", issue_number=it["number"], branch=f"feat/{it['number']}", env="cloud", tracker=tr)
 
+    def test_bootstrap_commands_surfaced_in_claim_issue_and_dispatch_plan(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from rule0.queue import claim_issue, main as queue_main
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "queue": {
+                            "tracker_backend": "local",
+                            "local_queue_relpath": "issues.jsonl",
+                            "bootstrap_commands": {"backend": "pip install -e ."},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "issues.jsonl").write_text(
+                json.dumps(
+                    {
+                        "id": "LOCAL-1",
+                        "number": "LOCAL-1",
+                        "title": "Demo",
+                        "body": "",
+                        "state": "open",
+                        "labels": ["greenlit:cloud"],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = queue_main(["--repo-dir", str(root), "dispatch-plan"])
+            self.assertEqual(rc, 0)
+            plan_out = json.loads(buf.getvalue())
+            self.assertEqual(plan_out.get("bootstrap_commands"), {"backend": "pip install -e ."})
+
+            cfg = load_config(root, require_config=True)
+            from rule0.tracker import LocalJsonlTrackerBackend
+
+            tr = LocalJsonlTrackerBackend(root, "issues.jsonl")
+            claimed = claim_issue("local", cfg, "", issue_number="LOCAL-1", branch="feat/demo", env="cloud", tracker=tr)
+            self.assertEqual(claimed.get("bootstrap_commands"), {"backend": "pip install -e ."})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -427,6 +427,80 @@ class TestLedgerCore(unittest.TestCase):
         )
         self.assertTrue(any("LedgerPrecisionRecallF1Mismatch" in v for v in bad_micro), bad_micro)
 
+    def test_restore_locked_checkpoint_verifies_sha_and_confines_vault_relpath(self) -> None:
+        import json as _json
+        from rule0.ledger import (
+            LOCKED_CHECKPOINTS_FILENAME,
+            _lock_payload_for_hash,
+            compute_canonical_json_sha256,
+            lock_checkpoint,
+            render_ledger_markdown,
+            write_ledger_markdown,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo = base / "repo"
+            bench = repo / "experiments"
+            vault = base / "vault"
+            bench.mkdir(parents=True)
+            artifact = repo / "model.bin"
+            artifact.write_bytes(b"weights")
+            ledger = bench / "ledger.jsonl"
+            upsert_experiment_run(
+                {"run_id": "r-lock", "status": "promoted", "metrics": {"f1": 0.85}},
+                ledger_path=ledger,
+            )
+            lock_checkpoint(
+                "lk-1",
+                run_id="r-lock",
+                component="core",
+                artifact_relpaths=["model.bin"],
+                bench_dir=bench,
+                ledger_filename="ledger.jsonl",
+                repo_root=repo,
+                vault_root=vault,
+            )
+            manifest_path = bench / LOCKED_CHECKPOINTS_FILENAME
+            orig_doc = _json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            # 1. Tampered content_sha256 fails closed
+            bad_sha_doc = _json.loads(_json.dumps(orig_doc))
+            bad_sha_doc["locks"][0]["content_sha256"] = "0" * 64
+            manifest_path.write_text(_json.dumps(bad_sha_doc), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "content_sha256"):
+                restore_locked_checkpoint("lk-1", bench_dir=bench, repo_root=repo, vault_root=vault)
+
+            # 2. Traversal vault_relpath fails closed even when content_sha256 is recomputed
+            escape_file = base / "secret.txt"
+            escape_file.write_bytes(b"secret")
+            trav_doc = _json.loads(_json.dumps(orig_doc))
+            trav_doc["locks"][0]["artifacts"][0]["vault_relpath"] = "../../secret.txt"
+            trav_doc["locks"][0]["content_sha256"] = compute_canonical_json_sha256(
+                _lock_payload_for_hash(trav_doc["locks"][0])
+            )
+            manifest_path.write_text(_json.dumps(trav_doc), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "escapes vault_dir"):
+                restore_locked_checkpoint("lk-1", bench_dir=bench, repo_root=repo, vault_root=vault)
+
+            # 3. Deterministic Markdown ledger renderer & CLI
+            md_out = bench / "LEDGER.md"
+            md_text = render_ledger_markdown(load_ledger_entries(ledger), title="Demo Ledger")
+            self.assertIn("# Demo Ledger", md_text)
+            self.assertIn("`r-lock`", md_text)
+            self.assertIn("f1=0.85", md_text)
+            write_ledger_markdown(ledger, md_out, title="Demo Ledger")
+            self.assertEqual(md_out.read_text(encoding="utf-8"), md_text)
+
+            from contextlib import redirect_stdout
+            import io
+            from rule0.ledger import main as ledger_main
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ledger_main(["--ledger", str(ledger), "--render-markdown", str(bench / "CLI_LEDGER.md")])
+            self.assertEqual(rc, 0)
+            self.assertTrue((bench / "CLI_LEDGER.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

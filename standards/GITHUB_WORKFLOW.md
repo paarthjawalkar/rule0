@@ -36,7 +36,7 @@ Repositories share one workflow vocabulary while defining their own subsystem `a
 
 1. **T-Shirt Sizing Only:** Express effort strictly as `XS`, `S`, `M`, `L`, or `XL` — never hours or days.
 2. **Feature Branches & Pull Requests:** Land changes via feature branches and PRs (`Closes #<N>`) rather than pushing directly to `main`.
-3. **Human Authorization Gate (Rule 14):** Never merge to `main`, cut a release tag, or deploy to production without explicit human authorization. For release-vs-deploy separation, fail-closed recovery defaults (roll back in production; iterate forward in prod-like pre-prod), and incident freezes, see [`RELEASE_AND_DEPLOY.md`](RELEASE_AND_DEPLOY.md).
+3. **Human Authorization Gate:** Never merge to `main`, cut a release tag, or deploy to production without explicit human authorization. For release-vs-deploy separation, fail-closed recovery defaults (roll back in production; iterate forward in prod-like pre-prod), and incident freezes, see [`RELEASE_AND_DEPLOY.md`](RELEASE_AND_DEPLOY.md).
 4. **Consolidated Dependabot Ordering Gate:** Merge consolidated dependency PRs **first** in an integration train; **never** close raw `dependabot/*` PRs before `origin/main` contains the consolidated commit (closing early mutes Dependabot notifications for those versions).
 5. **Cross-Platform Shell Hygiene:** On Windows PowerShell 5.1, never chain commands with `&&`/`||` (use `;` and check `$LASTEXITCODE`) and use single-quoted `@' ... '@` here-strings for bodies containing `$`. On macOS/Linux, use POSIX scripts and `python3`.
 

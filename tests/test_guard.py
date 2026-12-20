@@ -834,6 +834,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
                     "polyglot_extensibility",
                     "sdid_module_coverage",
                     "sdid_ledger_verify",
+                    "ledger_markdown_summary",
                 },
             )
 
@@ -1623,6 +1624,8 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             ("if_raise_no_else", "        if c:\n            raise\n"),
             ("if_return_then_raise", "        if not c:\n            return None\n        raise\n"),
             ("if_yield_then_raise", "        if c:\n            yield 1\n        raise\n"),
+            ("assign_yield_then_raise", "        val = yield 1\n        raise\n"),
+            ("bare_system_exit", "        SystemExit(1)\n"),
             ("loop_return_then_raise", "        for x in xs:\n            if x:\n                return x\n        raise\n"),
             ("nested_def_raise", "        def inner():\n            raise ValueError('x')\n        return inner\n"),
             ("try_if_return_finally_pass", "        try:\n            if c:\n                return\n        finally:\n            pass\n"),
@@ -1630,6 +1633,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
         ]
         must_allow = [
             ("bare_raise", "        raise\n"),
+            ("raise_system_exit", "        raise SystemExit(1)\n"),
             ("sys_exit", "        sys.exit(1)\n"),
             ("if_else_exit", "        if c:\n            raise\n        else:\n            sys.exit(1)\n"),
             ("with_raise", "        with ctx():\n            raise\n"),
@@ -1662,6 +1666,54 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             )
             res = scan_python_file(Path("m.py"), "m.py", in_strict_src=True, cfg=cfg, source_override=src)
             self.assertTrue(res["broad"], f"Expected [BroadExcept] for outer loop {kw}")
+
+    def test_guard_verifies_sibling_locked_checkpoints_and_advises_ledger_markdown(self) -> None:
+        from rule0.ledger import LOCKED_CHECKPOINTS_FILENAME, lock_checkpoint, upsert_experiment_run
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            root = base / "repo"
+            bench = root / "experiments"
+            vault = base / "vault"
+            bench.mkdir(parents=True)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src"], "strict_src_dirs": ["src"]},
+                        "ledger": {"default_ledger_relpath": "experiments/ledger.jsonl"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            artifact = root / "weights.pt"
+            artifact.write_bytes(b"ok")
+            ledger = bench / "ledger.jsonl"
+            upsert_experiment_run({"run_id": "r1", "status": "promoted", "metrics": {"f1": 0.9}}, ledger_path=ledger)
+            lock_checkpoint(
+                "lk1",
+                run_id="r1",
+                component="core",
+                artifact_relpaths=["weights.pt"],
+                bench_dir=bench,
+                ledger_filename="ledger.jsonl",
+                repo_root=root,
+                vault_root=vault,
+            )
+
+            # Advisory flags missing LEDGER.md summary
+            adv = build_adoption_advice(root)
+            self.assertTrue(any(r["id"] == "ledger_markdown_summary" for r in adv["recommendations"]), adv)
+
+            # Tampering locked_checkpoints.json fails guard.py --check
+            lp = bench / LOCKED_CHECKPOINTS_FILENAME
+            doc = json.loads(lp.read_text(encoding="utf-8"))
+            doc["locks"][0]["content_sha256"] = "f" * 64
+            lp.write_text(json.dumps(doc), encoding="utf-8")
+            viols = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[LockedCheckpointIntegrity]" in v for v in viols), viols)
 
 
 if __name__ == "__main__":
