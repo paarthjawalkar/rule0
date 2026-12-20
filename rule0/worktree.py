@@ -268,6 +268,30 @@ def _parse_worktrees(primary_repo: Path) -> List[Dict[str, str]]:
     return worktrees
 
 
+def _resolve_default_merge_target(primary_repo: Path, cfg: ProjectConfig) -> str:
+    candidates: List[str] = []
+    if cfg.worktree.default_branch and cfg.worktree.default_branch.strip():
+        clean = cfg.worktree.default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/")
+        if clean:
+            candidates.append(f"origin/{clean}")
+    sym = _run(["git", "-C", str(primary_repo), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], timeout=5.0)
+    if sym.returncode == 0 and sym.stdout.strip().startswith("origin/"):
+        ref = sym.stdout.strip()
+        if ref not in candidates:
+            candidates.append(ref)
+    for fallback in ("origin/main", "origin/master"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for cand in candidates:
+        chk = _run(["git", "-C", str(primary_repo), "rev-parse", "--verify", cand], timeout=5.0)
+        if chk.returncode == 0:
+            return cand
+    fallback_branch = (
+        (cfg.worktree.default_branch or "").strip().removeprefix("origin/").removeprefix("refs/heads/") or "main"
+    )
+    return f"origin/{fallback_branch}"  # rule0-default-branch-fallback
+
+
 def collect_audit(
     primary_repo: Path,
     *,
@@ -276,9 +300,10 @@ def collect_audit(
     active_ws: Optional[Set[str]] = None,
     pinned_ws: Optional[Set[str]] = None,
     protected_names: Optional[Set[str]] = None,
-    merge_target: str = "origin/main",
+    merge_target: Optional[str] = None,
 ) -> Dict[str, Any]:
     cfg = config if config is not None else load_config(primary_repo)
+    merge_target = merge_target if merge_target else _resolve_default_merge_target(primary_repo, cfg)
     wcfg = cfg.worktree
     act = active_ws or set()
     pin = pinned_ws or set()
@@ -516,7 +541,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-orphans", action="store_true")
     parser.add_argument("--no-gc", action="store_true")
     parser.add_argument("--no-fetch", action="store_true", help="Skip `git fetch origin` (offline tests only).")
-    parser.add_argument("--merge-target", default="origin/main")
+    parser.add_argument(
+        "--merge-target",
+        default=None,
+        help="Target ref for merged-ancestry checks (defaults to origin/<worktree.default_branch>, origin/HEAD, origin/main, or origin/master).",
+    )
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--protect", action="append", default=[])
     parser.add_argument("--primary-repo", type=Path, default=None)
@@ -564,6 +593,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for raw in (*cfg.worktree.extra_orphan_roots, *args.extra_orphan_root):
         orphan_roots.append(Path(os.path.expanduser(str(raw))))
 
+    eff_merge_target = args.merge_target or _resolve_default_merge_target(primary_repo, cfg)
     audit = collect_audit(
         primary_repo,
         config=cfg,
@@ -571,7 +601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         active_ws=active_ws,
         pinned_ws=pinned_ws,
         protected_names=protected_names,
-        merge_target=args.merge_target,
+        merge_target=eff_merge_target,
     )
     apply_result = None
     if args.apply:

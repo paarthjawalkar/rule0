@@ -150,6 +150,7 @@
         "spec/schemas/rule0_config.schema.json"
       ],
       "source_issues": [
+        "35",
         "4"
       ],
       "source_prs": [
@@ -292,7 +293,7 @@
     "spec/contracts/CONTRACT-002-release-and-upgrade.md"
   ],
   "coverage": {
-    "issue_count": 7,
+    "issue_count": 8,
     "issues": {
       "13": {
         "capabilities": [
@@ -325,6 +326,12 @@
       "30": {
         "capabilities": [
           "CAP-004"
+        ],
+        "decisions": []
+      },
+      "35": {
+        "capabilities": [
+          "CAP-002"
         ],
         "decisions": []
       },
@@ -438,6 +445,7 @@
       "17",
       "18",
       "30",
+      "35",
       "4",
       "6"
     ],
@@ -692,10 +700,11 @@
       ],
       "id": "guard_engine",
       "module_globs": [
-        "rule0/guard.py"
+        "rule0/guard.py",
+        "rule0/test_audit.py"
       ],
       "name": "Rule 0 AST/Diff Guard & Advisor",
-      "purpose": "Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, external check commands, lifecycle hooks, and read-only `--advise` discovery.",
+      "purpose": "Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, unit-test timing bloat & inefficiency audits (`rule0/test_audit.py`), external check commands, lifecycle hooks, and read-only `--advise` discovery.",
       "tier": "service"
     },
     {
@@ -838,6 +847,7 @@
         "rule0",
         "schema_version",
         "spec",
+        "test_audit",
         "train",
         "venv_candidates",
         "worktree"

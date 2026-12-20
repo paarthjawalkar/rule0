@@ -54,7 +54,7 @@
       "id": "guard_engine",
       "name": "Rule 0 AST/Diff Guard & Advisor",
       "tier": "service",
-      "purpose": "Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, external check commands, lifecycle hooks, and read-only `--advise` discovery.",
+      "purpose": "Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, unit-test timing bloat & inefficiency audits (`rule0/test_audit.py`), external check commands, lifecycle hooks, and read-only `--advise` discovery.",
       "depends_on": ["config_core", "spec_engine", "ledger_engine"],
       "forbidden_deps": [
         "queue_tracker",
@@ -62,7 +62,7 @@
         "worktree_runtime"
       ],
       "capabilities": ["CAP-002"],
-      "module_globs": ["rule0/guard.py"]
+      "module_globs": ["rule0/guard.py", "rule0/test_audit.py"]
     },
     {
       "id": "queue_tracker",

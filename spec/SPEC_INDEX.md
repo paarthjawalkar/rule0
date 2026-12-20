@@ -7,7 +7,7 @@
 | ID | Name | Tier | Depends On | Forbidden Deps | Capabilities | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `config_core` | Fail-Closed Config Core | `core` | - | ledger_engine, spec_engine, guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-001 | Load and strictly validate `.agents/rule0.json` / `.rule0.json` manifests into immutable typed dataclasses, and provide the zero-dependency Python 3.9->3.12 hook re-exec bootstrap (`rule0/hook_python.py`). |
-| `guard_engine` | Rule 0 AST/Diff Guard & Advisor | `service` | config_core, spec_engine, ledger_engine | queue_tracker, train_engine, worktree_runtime | CAP-002 | Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, external check commands, lifecycle hooks, and read-only `--advise` discovery. |
+| `guard_engine` | Rule 0 AST/Diff Guard & Advisor | `service` | config_core, spec_engine, ledger_engine | queue_tracker, train_engine, worktree_runtime | CAP-002 | Enforce deterministic AST/diff invariants, brownfield one-way ratchets, dev-governance air-gap, unit-test timing bloat & inefficiency audits (`rule0/test_audit.py`), external check commands, lifecycle hooks, and read-only `--advise` discovery. |
 | `ledger_engine` | Experiment Ledger & Checkpoint Vault | `data` | - | config_core, spec_engine, guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-004 | Maintain append-only finite JSONL experiment ledgers, split-leakage provenance audits (`rule0/split_audit.py`), deterministic Markdown summaries, and tamper-evident SHA-256 checkpoint vaults with zero internal dependencies. |
 | `queue_tracker` | Pluggable Issue Tracker & Work Queue | `service` | config_core | guard_engine, spec_engine, ledger_engine, train_engine, worktree_runtime | CAP-005 | Coordinate parallel local and remote workers using normalized issue records, target-file overlap locking, `blocked_by` DAG enforcement, and pluggable GitHub/local/custom backends. |
 | `spec_engine` | SDID Clean-Room Spec Engine | `domain` | config_core, ledger_engine | guard_engine, queue_tracker, train_engine, worktree_runtime | CAP-003 | Validate 5-layer clean-room `spec/` repositories, compile deterministic indexes, enforce architectural import boundaries and module coverage, and retrieve minimal `--context-for` subgraphs. |
@@ -19,7 +19,7 @@
 | Path | Title | Type | Properties |
 | :--- | :--- | :--- | :--- |
 | `spec/schemas/issue_record.schema.json` | Normalized Issue Tracker Record (IssueRecord) | `object` | blocked_by, body, id, labels, state, title, url |
-| `spec/schemas/rule0_config.schema.json` | Rule 0 Project Configuration Manifest (.agents/rule0.json) | `object` | github_repo, ledger, queue, repo_name, rule0, schema_version, spec, train, venv_candidates, worktree |
+| `spec/schemas/rule0_config.schema.json` | Rule 0 Project Configuration Manifest (.agents/rule0.json) | `object` | github_repo, ledger, queue, repo_name, rule0, schema_version, spec, test_audit, train, venv_candidates, worktree |
 | `spec/schemas/system_graph.schema.json` | SDID System Architecture Graph (spec/architecture/system_graph.json) | `object` | nodes, schema_version |
 
 ## Capabilities
@@ -84,6 +84,7 @@
 | `issue` | `17` | CAP-005 | - |
 | `issue` | `18` | CAP-003 | DEC-004 |
 | `issue` | `30` | CAP-004 | - |
+| `issue` | `35` | CAP-002 | - |
 | `issue` | `4` | CAP-001, CAP-002, CAP-003 | - |
 | `issue` | `6` | CAP-003 | - |
 | `pr` | `1` | CAP-007 | - |

@@ -23,6 +23,7 @@ rule0-queue = "rule0.queue:main"
 rule0-train = "rule0.train:main"
 rule0-worktree = "rule0.worktree:main"
 rule0-bootstrap = "rule0.bootstrap:main"
+rule0-test-audit = "rule0.test_audit:main"
 
 [tool.setuptools.packages.find]
 include = ["rule0*"]

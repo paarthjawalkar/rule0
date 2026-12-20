@@ -170,7 +170,7 @@ def _count_prs_ahead_of_main(
     runner: CommandRunner,
     repo_dir: Path,
     ref: str,
-    default_ref: str = "origin/main",
+    default_ref: str,
 ) -> int:
     res = _run_checked(
         runner,
@@ -245,8 +245,8 @@ def _sync_origin_and_check_drift(
             if merge_res.returncode != 0:
                 conflicted = _collect_conflicts_and_abort(runner, repo_dir)
                 raise TrainSweepError(
-                    f"Merge conflict while syncing origin/main into {base}.",
-                    details={"conflicted_ref": "origin/main", "conflicted_files": conflicted, "aborted": True},
+                    f"Merge conflict while syncing {default_ref} into {base}.",
+                    details={"conflicted_ref": default_ref, "conflicted_files": conflicted, "aborted": True},
                 )
             pre_sweep_sha = _run_checked(runner, ["git", "rev-parse", "HEAD"], repo_dir).stdout.strip()
 

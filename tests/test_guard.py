@@ -1077,6 +1077,174 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             advice_abs = build_adoption_advice(root)
             self.assertIn("ledger_metric_jump", [r["id"] for r in advice_abs["recommendations"]])
 
+    def test_guard_main_tty_prints_help_without_blocking(self) -> None:
+        from unittest import mock
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdin.isatty", return_value=True), redirect_stdout(buf):
+            rc = guard_main([])
+        self.assertEqual(rc, 0)
+        self.assertIn("usage:", buf.getvalue().lower())
+
+    def test_check_dockerignore_airgap_detects_nested_and_named_dockerfiles(self) -> None:
+        from rule0.guard import _check_dockerignore_airgap
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Dockerfile inside skip_dirs must be ignored
+            (root / ".venv").mkdir()
+            (root / ".venv" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            self.assertEqual(_check_dockerignore_airgap(root, (".rule0", ".agents")), [])
+
+            # Nested backend/Dockerfile must be flagged when .dockerignore is missing
+            (root / "backend").mkdir()
+            (root / "backend" / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+            viols = _check_dockerignore_airgap(root, (".rule0", ".agents"))
+            self.assertTrue(any("backend/Dockerfile" in v for v in viols), viols)
+
+            # Named Dockerfile.prod must also trigger .dockerignore check
+            (root / "backend" / "Dockerfile").unlink()
+            (root / "Dockerfile.prod").write_text("FROM python:3.12\n", encoding="utf-8")
+            viols_named = _check_dockerignore_airgap(root, (".rule0", ".agents"))
+            self.assertTrue(any("Dockerfile.prod" in v for v in viols_named), viols_named)
+
+            (root / ".dockerignore").write_text(".rule0\n.agents\n", encoding="utf-8")
+            self.assertEqual(_check_dockerignore_airgap(root, (".rule0", ".agents")), [])
+
+    def test_audit_diff_staged_ignores_unstaged_wip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": ["src"], "strict_src_dirs": ["src"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+            (root / "src" / "wip.py").write_text("W = 1\n", encoding="utf-8")
+            _git_commit_all(root, "init")
+
+            # Stage clean edit in app.py, then add unstaged broad-except WIP in both app.py and wip.py
+            (root / "src" / "app.py").write_text("def ok():\n    return 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "src/app.py"], check=True, capture_output=True)
+            (root / "src" / "app.py").write_text(
+                "def ok():\n    try:\n        return 2\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "wip.py").write_text(
+                "def bad():\n    try:\n        return 1\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "untracked.py").write_text(
+                "def untracked_bad():\n    try:\n        return 1\n    except Exception:\n        return 0\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(audit_diff_rule0_invariants(root, staged=True), [])
+            self.assertTrue(len(audit_diff_rule0_invariants(root, staged=False)) > 0)
+
+            # Now stage the broad-except in app.py -> staged check must catch it
+            subprocess.run(["git", "-C", str(root), "add", "src/app.py"], check=True, capture_output=True)
+            staged_viols = audit_diff_rule0_invariants(root, staged=True)
+            self.assertTrue(any("[Diff BroadExcept]" in v and "src/app.py" in v for v in staged_viols), staged_viols)
+            self.assertFalse(any("wip.py" in v or "untracked.py" in v for v in staged_viols), staged_viols)
+
+    def test_guard_runs_prf1_check_without_require_split_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / "experiments").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": [], "check_runtime_airgap": False},
+                        "ledger": {"require_split_audit_for_promoted": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ledger = root / "experiments" / "ledger.jsonl"
+            ledger.write_text(
+                json.dumps(
+                    {
+                        "run_id": "bad-prf1",
+                        "status": "ablation",
+                        "metrics": {"precision": 0.90, "recall": 0.80, "f1": 0.50},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            viols = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[LedgerPrecisionRecallF1Mismatch]" in v for v in viols), viols)
+
+    def test_branch_not_yet_landed_resolves_origin_master(self) -> None:
+        from rule0.guard import _branch_not_yet_landed_on_main
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            bare = base / "remote.git"
+            work = base / "work"
+            subprocess.run(["git", "init", "--bare", "-b", "master", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(work)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "T"], check=True, capture_output=True)
+            (work / "README.md").write_text("hi\n", encoding="utf-8")
+            _git_commit_all(work, "init")
+            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "master"], check=True, capture_output=True)
+
+            # Remove origin/HEAD so fallback must discover origin/master without origin/main
+            subprocess.run(["git", "-C", str(work), "remote", "set-head", "origin", "-d"], check=True, capture_output=True)
+            self.assertFalse(_branch_not_yet_landed_on_main(work, "master"))
+
+            subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/unmerged"], check=True, capture_output=True)
+            (work / "extra.txt").write_text("x\n", encoding="utf-8")
+            _git_commit_all(work, "unmerged")
+            self.assertTrue(_branch_not_yet_landed_on_main(work, "feat/unmerged"))
+
+    def test_advise_suggests_test_timing_audit_when_unconfigured(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / "tests").mkdir()
+            for i in range(5):
+                (root / "tests" / f"test_mod_{i}.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"scan_dirs": [], "check_runtime_airgap": False}}),
+                encoding="utf-8",
+            )
+            advice = build_adoption_advice(root)
+            self.assertIn("test_timing_audit", [r["id"] for r in advice["recommendations"]])
+
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {"scan_dirs": [], "check_runtime_airgap": False},
+                        "test_audit": {"max_total_seconds": 30.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            advice_after = build_adoption_advice(root)
+            self.assertNotIn("test_timing_audit", [r["id"] for r in advice_after["recommendations"]])
+
+    def test_staged_and_base_ref_mutually_exclusive(self) -> None:
+        from contextlib import redirect_stderr
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            rc = guard_main(["--check-diff", "--staged", "--base-ref", "origin/main"])
+        self.assertEqual(rc, 2)
+        self.assertIn("mutually exclusive", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

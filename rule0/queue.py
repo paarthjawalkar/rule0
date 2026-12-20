@@ -943,7 +943,7 @@ def _build_remote_escalation_footer(cfg: ProjectConfig) -> str:
     return (
         "\n---\n"
         "### Remote Sandbox Execution Contract\n"
-        f"- Work on a feature branch off `origin/{cfg.queue.integration_branch}` (or `origin/main`); never push directly to `main`.\n"
+        f"- Work on a feature branch off `origin/{cfg.queue.integration_branch}` (or the repository's default branch); never push directly to the default branch.\n"
         "- Follow `standards/RULE0.md` (Pre-Edit Fail-Closed & Deletions Contract, zero shims, `rule0/guard.py --check --check-diff`).\n"
         f"- If missing local context (`{choices}`), **STOP** and open a Draft PR via `flag-context --needed <{choices}> --create-draft-pr`.\n"
     )

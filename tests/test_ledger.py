@@ -330,6 +330,74 @@ class TestLedgerCore(unittest.TestCase):
             self.assertIn("eval_group_count", unk_res)
             self.assertIn("train_group_count", unk_res)
 
+    def test_cli_check_split_audit_and_check_jumps(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        import json as _json
+
+        from rule0.ledger import main as ledger_main
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "ledger.jsonl"
+            clean_sa = {
+                "schema_version": "1.0",
+                "zero_leakage_verified": True,
+                "hash_algorithm": "sha256",
+                "train_count": 50,
+                "eval_count": 10,
+                "train_groups": ["g1"],
+                "eval_groups": ["g2"],
+                "train_split_manifest_sha256": "aaa",
+                "eval_split_manifest_sha256": "bbb",
+                "content_hash_overlaps": 0,
+                "group_overlaps": 0,
+                "perceptual_overlaps": 0,
+                "issues": [],
+            }
+            clean_sa["audit_sha256"] = compute_split_audit_sha256(clean_sa)
+            upsert_experiment_run(
+                {
+                    "run_id": "base-1",
+                    "status": "baseline",
+                    "params": {"architecture": "m1"},
+                    "metrics": {"f1": 0.40},
+                    "split_audit": clean_sa,
+                },
+                ledger_path=ledger,
+            )
+            upsert_experiment_run(
+                {
+                    "run_id": "promo-1",
+                    "status": "promoted",
+                    "params": {"architecture": "m1"},
+                    "metrics": {"f1": 0.72},
+                },
+                ledger_path=ledger,
+            )
+
+            buf_fail = io.StringIO()
+            with redirect_stdout(buf_fail):
+                rc_fail = ledger_main(["--ledger", str(ledger), "--check-split-audit"])
+            self.assertEqual(rc_fail, 1)
+            doc_fail = _json.loads(buf_fail.getvalue())
+            self.assertFalse(doc_fail["ok"])
+            self.assertTrue(any("promo-1" in v for v in doc_fail["violations"]))
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = ledger_main(
+                    ["--ledger", str(ledger), "--check-split-audit", "--legacy-run-id", "promo-1"]
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(_json.loads(buf_ok.getvalue())["ok"])
+
+            buf_jump = io.StringIO()
+            with redirect_stdout(buf_jump):
+                rc_jump = ledger_main(["--ledger", str(ledger), "--check-jumps", "--jump-threshold-pp", "5.0"])
+            self.assertEqual(rc_jump, 0)
+            doc_jump = _json.loads(buf_jump.getvalue())
+            self.assertGreaterEqual(doc_jump["advisory_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

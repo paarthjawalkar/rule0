@@ -10,13 +10,14 @@ Runs once at the start of a session in a Git worktree:
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
     _THIS_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -62,7 +63,7 @@ def _has_dirty_tracked_changes(repo_dir: Path) -> bool:
 
 def _has_unique_unmerged_commits(
     repo_dir: Path,
-    upstream_ref: str = "origin/main",
+    upstream_ref: str,
     head_ref: str = "HEAD",
 ) -> Optional[bool]:
     rc, out, _ = _run_git(repo_dir, ["cherry", upstream_ref, head_ref])
@@ -83,10 +84,10 @@ def _resolve_default_branch(repo_dir: Path, configured: Optional[str] = None) ->
         branch = sym_out.removeprefix("origin/")
         if branch:
             return branch, sym_out
-    for cand in ("main", "master"):
-        rc_ref, _, _ = _run_git(repo_dir, ["rev-parse", "--verify", f"origin/{cand}"])
+    for origin_cand in ("origin/main", "origin/master"):
+        rc_ref, _, _ = _run_git(repo_dir, ["rev-parse", "--verify", origin_cand])
         if rc_ref == 0:
-            return cand, f"origin/{cand}"
+            return origin_cand.removeprefix("origin/"), origin_cand
     return "main", "origin/main"
 
 
@@ -228,8 +229,18 @@ def bootstrap_worktree_session(
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}], "summary": msg}
 
 
-def main() -> int:
-    if sys.version_info < (3, 12):
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Harness-agnostic SessionStart worktree bootstrap & status emitter (JSON stdout)."
+    )
+    parser.add_argument("--repo-root", type=str, default=None, help="Target repository or worktree root.")
+    parser.add_argument("--config", type=str, default=None, help="Explicit path to rule0.json.")
+    parser.add_argument("--no-fetch", action="store_true", help="Skip `git fetch origin`.")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    if argv is None and sys.version_info < (3, 12):
         hook_py = Path(__file__).resolve().with_name("hook_python.py")
         spec = importlib.util.spec_from_file_location("rule0_hook_python", hook_py)
         if spec is None or spec.loader is None:
@@ -238,9 +249,21 @@ def main() -> int:
         spec.loader.exec_module(mod)
         mod.ensure_hook_python_312(__file__)
 
-    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    args = build_parser().parse_args(argv)
+    raw = sys.stdin.read() if (argv is None and not sys.stdin.isatty()) else ""
     payload: Dict[str, Any] = json.loads(raw) if raw.strip() else {}
-    result = bootstrap_worktree_session(payload)
+    explicit_root = Path(args.repo_root).resolve() if args.repo_root else None
+    if explicit_root is not None:
+        payload["cwd"] = str(explicit_root)
+    explicit_cfg = (
+        load_config(
+            explicit_root or _resolve_workspace_dir(payload),
+            config_path=Path(args.config),
+        )
+        if args.config
+        else None
+    )
+    result = bootstrap_worktree_session(payload, config=explicit_cfg, fetch=not args.no_fetch)
     sys.stdout.write(json.dumps(result) + "\n")
     sys.stdout.flush()
     return 0

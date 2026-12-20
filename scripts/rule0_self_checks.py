@@ -45,6 +45,7 @@ from rule0.config import (
     QueueConfig,
     Rule0Config,
     SpecConfig,
+    TestAuditConfig,
     TrainConfig,
     WorktreeConfig,
 )
@@ -98,6 +99,7 @@ _SECTION_DATACLASSES: Tuple[Tuple[str, type], ...] = (
     ("worktree", WorktreeConfig),
     ("ledger", LedgerConfig),
     ("spec", SpecConfig),
+    ("test_audit", TestAuditConfig),
 )
 _UNSAFE_RUN_EXPR_RE = re.compile(r"\$\{\{\s*(?:inputs|github)\.")
 
@@ -442,6 +444,13 @@ def _validate_against_schema(
                 f"[SelfCheckConfigSchema] {file_rel} field '{path_label}' value {value!r} < minimum {minimum}"
             )
 
+    excl_min = schema.get("exclusiveMinimum")
+    if isinstance(excl_min, (int, float)) and isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value <= excl_min:
+            violations.append(
+                f"[SelfCheckConfigSchema] {file_rel} field '{path_label}' value {value!r} <= exclusiveMinimum {excl_min}"
+            )
+
     if isinstance(value, dict):
         props = schema.get("properties")
         props_dict = props if isinstance(props, dict) else {}
@@ -688,6 +697,94 @@ def _check_cli_script_sys_path_bootstrap(root: Path, violations: List[str]) -> N
             )
 
 
+DEFAULT_BRANCH_FALLBACK_MARKER = "rule0-default-branch-fallback"
+
+
+def _check_cli_uses_argparse(root: Path, violations: List[str]) -> None:
+    rule0_dir = root / "rule0"
+    if not rule0_dir.is_dir():
+        return
+    for py_file in sorted(rule0_dir.glob("*.py")):
+        if py_file.name == "__init__.py" or py_file.name.startswith("_"):
+            continue
+        try:
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=py_file.name)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            violations.append(f"[SelfCheckCLIHelp] Failed parsing rule0/{py_file.name}: {exc}")
+            continue
+        has_main = any(isinstance(node, ast.FunctionDef) and node.name == "main" for node in tree.body)
+        if not has_main:
+            continue
+        imports_argparse = any(
+            (isinstance(node, ast.Import) and any(a.name == "argparse" for a in node.names))
+            or (isinstance(node, ast.ImportFrom) and node.module == "argparse")
+            for node in ast.walk(tree)
+        )
+        builds_parser = any(
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "ArgumentParser")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "ArgumentParser")
+            )
+            for node in ast.walk(tree)
+        )
+        if not (imports_argparse and builds_parser):
+            violations.append(
+                f"[SelfCheckCLIHelp] CLI module `rule0/{py_file.name}` defines `main()` without "
+                "argparse ArgumentParser (--help support required)"
+            )
+
+
+def _collect_docstring_node_ids(tree: ast.AST) -> set:
+    ids: set = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", None)
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                ids.add(id(body[0].value))
+    return ids
+
+
+def _check_no_hardcoded_origin_main(root: Path, violations: List[str]) -> None:
+    rule0_dir = root / "rule0"
+    if not rule0_dir.is_dir():
+        return
+    for py_file in sorted(rule0_dir.glob("*.py")):
+        try:
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=py_file.name)
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            violations.append(f"[SelfCheckDefaultBranch] Failed parsing rule0/{py_file.name}: {exc}")
+            continue
+        lines = source.splitlines()
+        docstring_ids = _collect_docstring_node_ids(tree)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            if id(node) in docstring_ids:
+                continue
+            if "origin/main" not in node.value:
+                continue
+            lineno = getattr(node, "lineno", 1)
+            end_lineno = getattr(node, "end_lineno", lineno)
+            win_start = max(0, lineno - 16)
+            win_end = min(len(lines), end_lineno + 15)
+            window_text = "\n".join(lines[win_start:win_end])
+            line_text = lines[lineno - 1] if 0 <= lineno - 1 < len(lines) else ""
+            if "origin/master" in window_text or DEFAULT_BRANCH_FALLBACK_MARKER in line_text:
+                continue
+            violations.append(
+                f"[SelfCheckDefaultBranch] rule0/{py_file.name}:L{lineno} hardcodes 'origin/main' "
+                "without a default-branch fallback chain (origin/HEAD -> origin/main -> origin/master)"
+            )
+
+
 def audit_repo(repo_root: Path, config: Any) -> List[str]:
     """Run all `rule0` self-enforcement invariants."""
     _ = config
@@ -711,4 +808,6 @@ def audit_repo(repo_root: Path, config: Any) -> List[str]:
     _check_domain_probes_present(root, violations)
     _check_pyproject_cli_scripts(root, violations)
     _check_cli_script_sys_path_bootstrap(root, violations)
+    _check_cli_uses_argparse(root, violations)
+    _check_no_hardcoded_origin_main(root, violations)
     return violations

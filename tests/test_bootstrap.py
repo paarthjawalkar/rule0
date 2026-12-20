@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from rule0.bootstrap import bootstrap_worktree_session
+from rule0.bootstrap import bootstrap_worktree_session, main as bootstrap_main
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -115,6 +118,31 @@ class TestSessionBootstrap(unittest.TestCase):
 
             out2 = bootstrap_worktree_session({"workspacePaths": [str(linked_wt)]}, main_repo=main_wt, fetch=False)
             self.assertIn("git=existing", out2["summary"])
+
+    def test_cli_help_and_repo_root_flag(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                bootstrap_main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("usage:", buf.getvalue().lower())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.email", "t@e.com")
+            _git(root, "config", "user.name", "T")
+            (root / "README.md").write_text("hi\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "init")
+
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = bootstrap_main(["--repo-root", str(root), "--no-fetch"])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(out_buf.getvalue())
+            self.assertIn("summary", parsed)
+            self.assertIn(root.as_posix(), parsed["summary"])
 
 
 if __name__ == "__main__":
