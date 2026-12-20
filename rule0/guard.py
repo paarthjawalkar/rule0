@@ -33,6 +33,10 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from rule0._guard_hooks import (
+    check_pr_integration_command_guard,
+    classify_release_cmd,
+)
 from rule0.config import (
     ConfigError,
     DEFAULT_FORBIDDEN_RUNTIME_PREFIXES,
@@ -55,10 +59,6 @@ _FILE_MUTATING_TOOL_NAMES: frozenset[str] = frozenset(
 _SHELL_TOOL_NAMES: frozenset[str] = frozenset({"run_command", "bash", "shell"})
 _MUTATING_TOOL_NAMES: frozenset[str] = _FILE_MUTATING_TOOL_NAMES | _SHELL_TOOL_NAMES
 
-_DEFAULT_MUTATING_RELEASE_CMD_RE = re.compile(
-    r"\bgit\s+(?:commit|push|merge)\b|\bgh\s+pr\s+(?:merge|create)\b|\bgit\s+rebase\b[^\n;|&]*\bmain\b",
-    re.IGNORECASE,
-)
 _DEFAULT_DIFF_GUARD_CMD_RE = re.compile(
     r"\bgit\s+(?:commit|push|merge)\b|\bgh\s+pr\s+(?:merge|create)\b",
     re.IGNORECASE,
@@ -68,31 +68,6 @@ _WORKAROUND_AUTH_RE = re.compile(
     re.IGNORECASE,
 )
 _VOCAB_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 '&-]{1,40}$")
-_CONSOLIDATION_BRANCH_RE = re.compile(r"(?:^|/)(?:integrate|batch|consolidate|dependabot)", re.IGNORECASE)
-
-_GH_PR_MERGE_VALUE_FLAGS: frozenset[str] = frozenset(
-    {
-        "-R",
-        "--repo",
-        "-t",
-        "--subject",
-        "-b",
-        "--body",
-        "-F",
-        "--body-file",
-        "-A",
-        "--author-email",
-        "--match-head-commit",
-    }
-)
-_GH_PR_CLOSE_VALUE_FLAGS: frozenset[str] = frozenset({"-R", "--repo", "-c", "--comment"})
-_GIT_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
-_GIT_MERGE_VALUE_FLAGS: frozenset[str] = frozenset(
-    {"-m", "-F", "--file", "-s", "--strategy", "-X", "--strategy-option", "-S"}
-)
-_SHELL_LEADING_KEYWORDS: frozenset[str] = frozenset({"do", "then", "else", "elif", "command", "env"})
-_CHECKOUT_PATHSPEC_FLAGS: frozenset[str] = frozenset({"-p", "--patch", "--ours", "--theirs", "-m", "--merge"})
-_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
 
 def _resolve_git_dir(repo_root: Path) -> Optional[Path]:
@@ -301,6 +276,7 @@ def scan_python_file(
     hardcoded_paths: List[Dict[str, Any]] = []
     runtime_airgap: List[Dict[str, Any]] = []
     inline_vocabs: List[Dict[str, Any]] = []
+    subprocess_timeouts: List[Dict[str, Any]] = []
 
     parent_map: Dict[ast.AST, ast.AST] = {}
     for pnode in ast.walk(tree):
@@ -429,6 +405,21 @@ def scan_python_file(
                         }
                     )
 
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "run"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"
+        ):
+            has_kwargs_unpack = any(k.arg is None for k in node.keywords)
+            timeout_kw = next((k for k in node.keywords if k.arg == "timeout"), None)
+            missing_timeout = timeout_kw is None or (
+                isinstance(timeout_kw.value, ast.Constant) and timeout_kw.value.value is None
+            )
+            if not has_kwargs_unpack and missing_timeout and not _has_rule0_ok(lines, node.lineno):
+                subprocess_timeouts.append({"file": rel_posix, "line": node.lineno})
+
     return {
         "broad": broad,
         "data_swallow": data_swallow,
@@ -437,6 +428,7 @@ def scan_python_file(
         "hardcoded_paths": hardcoded_paths,
         "runtime_airgap": runtime_airgap,
         "inline_vocabs": inline_vocabs,
+        "subprocess_timeouts": subprocess_timeouts,
     }
 
 
@@ -487,11 +479,8 @@ def check_bundle_airgap(
     return violations
 
 
-def _check_dockerignore_airgap(
-    root: Path,
-    forbidden_prefixes: Sequence[str],
-    skip_dirs: Optional[Set[str]] = None,
-) -> List[str]:
+def find_dockerfiles(root: Path, skip_dirs: Optional[Set[str]] = None) -> List[str]:
+    """Return sorted repo-relative paths of all `Dockerfile` / `Dockerfile.*` files (pruning `skip_dirs`)."""
     eff_skip = set(DEFAULT_SKIP_DIRS) if skip_dirs is None else set(skip_dirs)
     dockerfiles: List[str] = []
     for cur_root, dirs, files in os.walk(root):
@@ -500,6 +489,15 @@ def _check_dockerignore_airgap(
         for fname in sorted(files):
             if fname == "Dockerfile" or fname.startswith("Dockerfile."):
                 dockerfiles.append((cur_dir / fname).relative_to(root).as_posix())
+    return dockerfiles
+
+
+def _check_dockerignore_airgap(
+    root: Path,
+    forbidden_prefixes: Sequence[str],
+    skip_dirs: Optional[Set[str]] = None,
+) -> List[str]:
+    dockerfiles = find_dockerfiles(root, skip_dirs=skip_dirs)
     if not dockerfiles:
         return []
     di_path = root / ".dockerignore"
@@ -646,6 +644,7 @@ def _collect_ast_category_findings(
         "private_import": [],
         "hardcoded_path": [],
         "runtime_airgap": [],
+        "subprocess_timeout": [],
     }
 
     cache_enabled = bool(use_cache and r0.use_ast_cache)
@@ -731,6 +730,14 @@ def _collect_ast_category_findings(
                     (
                         rel,
                         f"[RuntimeAirgap] {item['file']}:{item['line']} production code must not import dev-governance package (`{item['stmt']}`)",
+                    )
+                )
+        if r0.check_subprocess_timeout:
+            for item in res.get("subprocess_timeouts", ()):
+                by_category["subprocess_timeout"].append(
+                    (
+                        rel,
+                        f"[SubprocessNoTimeout] {item['file']}:{item['line']} `subprocess.run()` must specify an explicit finite `timeout=`",
                     )
                 )
 
@@ -853,15 +860,18 @@ def build_adoption_advice(
     recommendations: List[Dict[str, Any]] = []
 
     # 1. Container air-gap check
-    if (root / "Dockerfile").is_file() and not r0.check_dockerignore_airgap:
-        recommendations.append(
-            {
-                "id": "dockerignore_airgap",
-                "level": 1,
-                "reason": "Dockerfile detected while rule0.check_dockerignore_airgap is false.",
-                "suggestion": "Set `rule0.check_dockerignore_airgap: true` and exclude `.rule0`, `.agents`, and `docs/agents` in `.dockerignore`.",
-            }
-        )
+    if not r0.check_dockerignore_airgap:
+        dockerfiles = find_dockerfiles(root, skip_dirs=skip_dirs)
+        if dockerfiles:
+            sample = ", ".join(dockerfiles[:3])
+            recommendations.append(
+                {
+                    "id": "dockerignore_airgap",
+                    "level": 1,
+                    "reason": f"Dockerfile(s) ({sample}) detected while rule0.check_dockerignore_airgap is false.",
+                    "suggestion": "Set `rule0.check_dockerignore_airgap: true` and exclude `.rule0`, `.agents`, and `docs/agents` in `.dockerignore`.",
+                }
+            )
 
     # 2. Brownfield ratchet tightening opportunities
     if r0.ratchet_caps:
@@ -1077,8 +1087,19 @@ def audit_repo_rule0_invariants(
         if not (root / req_rel).is_file():
             violations.append(f"[GovernanceMissing] Required governance file missing: {req_rel}")
 
-    syntax_violations, by_category, _scanned_rels = _collect_ast_category_findings(root, cfg, use_cache=use_cache)
+    syntax_violations, by_category, scanned_rels = _collect_ast_category_findings(root, cfg, use_cache=use_cache)
     violations.extend(syntax_violations)
+
+    if r0.max_module_lines is not None:
+        for rel in scanned_rels:
+            fp = (root / rel).resolve()
+            if not fp.is_file() or not _is_under_any_dir(fp, root, r0.strict_src_dirs):
+                continue
+            mod_lines = fp.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            if len(mod_lines) > r0.max_module_lines and not any(_RULE0_OK_RE.search(ln) for ln in mod_lines[:5]):
+                violations.append(
+                    f"[ModuleLineBudget] {rel} has {len(mod_lines)} lines (> max_module_lines={r0.max_module_lines})"
+                )
 
     for cat, items in by_category.items():
         if cat not in r0.ratchet_caps:
@@ -1185,13 +1206,19 @@ def audit_repo_rule0_invariants(
     return violations
 
 
-def _resolve_diff_base_ref(root: Path, base_ref: Optional[str] = None) -> Optional[str]:
+def _resolve_diff_base_ref(
+    root: Path,
+    base_ref: Optional[str] = None,
+    *,
+    default_branch: Optional[str] = None,
+) -> Optional[str]:
     if base_ref:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", base_ref],
             capture_output=True,
             text=True,
             check=False,
+            timeout=10.0,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"Explicit --base-ref {base_ref!r} could not be resolved: {proc.stderr.strip()}")
@@ -1201,19 +1228,29 @@ def _resolve_diff_base_ref(root: Path, base_ref: Optional[str] = None) -> Option
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=10.0,
             )
             if mb.returncode == 0 and mb.stdout.strip():
                 return mb.stdout.strip()
         return base_ref
     candidates: List[str] = []
+    if default_branch and default_branch.strip():
+        clean = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
+        if clean:
+            for c in (f"origin/{clean}", clean):
+                if c not in candidates:
+                    candidates.append(c)
     sym = subprocess.run(
         ["git", "-C", str(root), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
         capture_output=True,
         text=True,
         check=False,
+        timeout=10.0,
     )
     if sym.returncode == 0 and sym.stdout.strip():
-        candidates.append(sym.stdout.strip())
+        ref = sym.stdout.strip()
+        if ref not in candidates:
+            candidates.append(ref)
     for fallback in ("origin/main", "origin/master", "main", "master", "HEAD"):
         if fallback not in candidates:
             candidates.append(fallback)
@@ -1223,6 +1260,7 @@ def _resolve_diff_base_ref(root: Path, base_ref: Optional[str] = None) -> Option
             capture_output=True,
             text=True,
             check=False,
+            timeout=10.0,
         )
         if proc.returncode == 0:
             if cand != "HEAD":
@@ -1231,6 +1269,7 @@ def _resolve_diff_base_ref(root: Path, base_ref: Optional[str] = None) -> Option
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=10.0,
                 )
                 if mb.returncode == 0 and mb.stdout.strip():
                     return mb.stdout.strip()
@@ -1261,6 +1300,7 @@ def _collect_diff_added_python_lines(
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=30.0,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git diff failed against {diff_label}: {proc.stderr.strip()}")
@@ -1297,6 +1337,7 @@ def compute_code_diff_sha256(root: Path, *, config: Optional[ProjectConfig] = No
             capture_output=True,
             text=True,
             check=True,
+            timeout=15.0,
         )
         df = subprocess.run(
             ["git", "-C", str(resolved), "diff", "HEAD", "--", *existing_watches],
@@ -1305,8 +1346,9 @@ def compute_code_diff_sha256(root: Path, *, config: Optional[ProjectConfig] = No
             encoding="utf-8",
             errors="replace",
             check=True,
+            timeout=30.0,
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"git inspection failed: {exc}") from exc
     if not st.stdout.strip() and not df.stdout.strip():
         return ""
@@ -1332,6 +1374,16 @@ def _audit_diff_new_module_spec_touch(
     except SpecGuardError as exc:
         return [f"[Diff SpecDrift] {exc}"]
     spec_rel = spec_path.relative_to(root).as_posix()
+    spec_pathspecs = [spec_rel]
+    custom_haz_rel: Optional[str] = None
+    if cfg.spec.hazards_dir is not None:
+        try:
+            haz_path = resolve_inside_root(cfg.spec.hazards_dir, root, field="hazards_dir", source="diff_spec_touch")
+        except SpecGuardError as exc:
+            return [f"[Diff SpecDrift] {exc}"]
+        custom_haz_rel = haz_path.relative_to(root).as_posix()
+        if custom_haz_rel not in spec_pathspecs:
+            spec_pathspecs.append(custom_haz_rel)
 
     if staged or eff_base is None:
         added_cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=A"]
@@ -1344,6 +1396,7 @@ def _audit_diff_new_module_spec_touch(
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=30.0,
     )
     if added_proc.returncode != 0:
         raise RuntimeError(f"git diff (added files) failed: {added_proc.stderr.strip()}")
@@ -1357,6 +1410,7 @@ def _audit_diff_new_module_spec_touch(
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=15.0,
         )
         if untracked_proc.returncode != 0:
             raise RuntimeError(f"git ls-files (untracked files) failed: {untracked_proc.stderr.strip()}")
@@ -1400,7 +1454,7 @@ def _audit_diff_new_module_spec_touch(
             "--name-only",
             "--diff-filter=ACMR",
             "--",
-            spec_rel,
+            *spec_pathspecs,
         ]
     else:
         spec_cmd = [
@@ -1414,7 +1468,7 @@ def _audit_diff_new_module_spec_touch(
             "--diff-filter=ACMR",
             eff_base,
             "--",
-            spec_rel,
+            *spec_pathspecs,
         ]
     spec_proc = subprocess.run(
         spec_cmd,
@@ -1423,6 +1477,7 @@ def _audit_diff_new_module_spec_touch(
         encoding="utf-8",
         errors="replace",
         check=False,
+        timeout=30.0,
     )
     if spec_proc.returncode != 0:
         raise RuntimeError(f"git diff (spec files) failed: {spec_proc.stderr.strip()}")
@@ -1440,13 +1495,14 @@ def _audit_diff_new_module_spec_touch(
                 "--others",
                 "--exclude-standard",
                 "--",
-                spec_rel,
+                *spec_pathspecs,
             ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=15.0,
         )
         if spec_untracked_proc.returncode != 0:
             raise RuntimeError(f"git ls-files (untracked spec files) failed: {spec_untracked_proc.stderr.strip()}")
@@ -1459,13 +1515,18 @@ def _audit_diff_new_module_spec_touch(
     }
     graph_rel = f"{spec_rel}/architecture/system_graph.json"
     has_graph_touch = graph_rel in spec_touched
-    layer_prefixes = (
+    layer_prefixes_list = [
         f"{spec_rel}/capabilities/",
         f"{spec_rel}/contracts/",
         f"{spec_rel}/decisions/",
         f"{spec_rel}/schemas/",
         f"{spec_rel}/hazards/",
-    )
+    ]
+    if custom_haz_rel is not None:
+        haz_pref = custom_haz_rel.rstrip("/") + "/"
+        if haz_pref not in layer_prefixes_list:
+            layer_prefixes_list.append(haz_pref)
+    layer_prefixes = tuple(layer_prefixes_list)
     has_layer_touch = any(p.startswith(layer_prefixes) for p in spec_touched)
     if has_graph_touch and has_layer_touch:
         return []
@@ -1509,7 +1570,7 @@ def audit_diff_rule0_invariants(
         added_map = _collect_diff_added_python_lines(root, staged=True)
         untracked: Set[str] = set()
     else:
-        eff_base = _resolve_diff_base_ref(root, base_ref=base_ref)
+        eff_base = _resolve_diff_base_ref(root, base_ref=base_ref, default_branch=cfg.worktree.default_branch)
         added_map = _collect_diff_added_python_lines(root, base_ref=base_ref, resolved_base=eff_base)
         untracked_globs = [f"{d.rstrip('/')}/*.py" for d in r0.scan_dirs] + [
             f"{d.rstrip('/')}/**/*.py" for d in r0.scan_dirs
@@ -1519,8 +1580,16 @@ def audit_diff_rule0_invariants(
             capture_output=True,
             text=True,
             check=False,
+            timeout=15.0,
         )
-        untracked = {ln.strip() for ln in st.stdout.splitlines() if ln.strip()}
+        if st.returncode != 0:
+            raise RuntimeError(f"git ls-files (untracked files) failed: {st.stderr.strip()}")
+        skip_dirs = set(r0.skip_dirs)
+        untracked = {
+            ln.strip()
+            for ln in st.stdout.splitlines()
+            if ln.strip() and not (set(Path(ln.strip()).parts) & skip_dirs)
+        }
     touched_files = sorted(set(added_map.keys()) | untracked)
 
     violations: List[str] = []
@@ -1543,6 +1612,7 @@ def audit_diff_rule0_invariants(
                 encoding="utf-8-sig",
                 errors="replace",
                 check=False,
+                timeout=15.0,
             )
             if blob.returncode != 0:
                 if not added_lns:
@@ -1589,6 +1659,12 @@ def audit_diff_rule0_invariants(
                 if _is_touched(int(item["line"])):
                     violations.append(
                         f"[Diff InlineVocab] {rel}:{item['line']} `{item['target']}` has {item['count']} inline strings"
+                    )
+        if r0.check_subprocess_timeout:
+            for item in res.get("subprocess_timeouts", ()):
+                if _is_touched(int(item["line"])):
+                    violations.append(
+                        f"[Diff SubprocessNoTimeout] {rel}:{item['line']} `subprocess.run()` must specify an explicit finite `timeout=`"
                     )
 
     if cfg.spec.require_spec_touch_on_new_module:
@@ -1660,476 +1736,6 @@ def find_silent_data_swallowers(
             except SyntaxError as exc:
                 errs.append(f"{rel}:{exc.lineno}: {exc.msg}")
     return items, errs
-
-
-# ---------------------------------------------------------------------------
-# Shell tokenizer + PR Integration Train / Dependabot Command Guard
-# ---------------------------------------------------------------------------
-
-
-def _tokenize_shell_segment(seg: str) -> List[str]:
-    tokens: List[str] = []
-    cur: List[str] = []
-    has_tok = False
-    in_single = False
-    in_double = False
-    i = 0
-    m = len(seg)
-    while i < m:
-        ch = seg[i]
-        if in_single:
-            if ch == "'":
-                in_single = False
-            else:
-                cur.append(ch)
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < m and seg[i + 1] == '"':
-                cur.append('"')
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-                i += 1
-                continue
-            cur.append(ch)
-            i += 1
-            continue
-        if ch.isspace():
-            if has_tok:
-                tokens.append("".join(cur))
-                cur = []
-                has_tok = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            has_tok = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            has_tok = True
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < m and seg[i + 1] in ('"', "'", " "):
-            cur.append(seg[i + 1])
-            has_tok = True
-            i += 2
-            continue
-        cur.append(ch)
-        has_tok = True
-        i += 1
-    if has_tok:
-        tokens.append("".join(cur))
-    return tokens
-
-
-def _split_shell_commands(cmd_line: str) -> List[List[str]]:
-    segments: List[str] = []
-    cur: List[str] = []
-    in_single = False
-    in_double = False
-    i = 0
-    m = len(cmd_line)
-    while i < m:
-        ch = cmd_line[i]
-        if in_single:
-            cur.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < m and cmd_line[i + 1] == '"':
-                cur.append('\\"')
-                i += 2
-                continue
-            cur.append(ch)
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            cur.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            cur.append(ch)
-            i += 1
-            continue
-        if ch in (";", "\n", "|"):
-            segments.append("".join(cur))
-            cur = []
-            if ch == "|" and i + 1 < m and cmd_line[i + 1] == "|":
-                i += 2
-            else:
-                i += 1
-            continue
-        if ch == "&" and i + 1 < m and cmd_line[i + 1] == "&":
-            segments.append("".join(cur))
-            cur = []
-            i += 2
-            continue
-        cur.append(ch)
-        i += 1
-    if cur:
-        segments.append("".join(cur))
-
-    out: List[List[str]] = []
-    for seg in segments:
-        toks = _tokenize_shell_segment(seg)
-        while toks and (toks[0] in _SHELL_LEADING_KEYWORDS or toks[0] == "&" or ("=" in toks[0] and not toks[0].startswith("-"))):
-            toks = toks[1:]
-        if toks:
-            out.append(toks)
-    return out
-
-
-def _exe_stem(raw_token: str) -> str:
-    cleaned = raw_token.strip().strip("\"'")
-    base = re.split(r"[/\\]", cleaned)[-1].lower()
-    return base[:-4] if base.endswith(".exe") else base
-
-
-def _resolve_cmd_dir(base_dir: Path, raw_arg: str) -> Path:
-    if _WIN_DRIVE_PREFIX_RE.match(raw_arg) or raw_arg.startswith(("/", "\\")):
-        cand = Path(raw_arg)
-    else:
-        cand = base_dir / raw_arg
-    return cand.resolve() if cand.exists() else Path(os.path.abspath(str(cand)))
-
-
-def _extract_first_positional(args_seq: Sequence[str], value_flags: frozenset[str]) -> Optional[str]:
-    i = 0
-    while i < len(args_seq):
-        tok = args_seq[i]
-        if tok == "--":
-            return args_seq[i + 1] if i + 1 < len(args_seq) else None
-        if tok in value_flags:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        return tok
-    return None
-
-
-def _resolve_git_branch(worktree_dir: Path) -> str:
-    if not worktree_dir.exists():
-        return ""
-    proc = subprocess.run(
-        ["git", "-C", str(worktree_dir), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 else ""
-
-
-def _resolve_upstream_default_ref(
-    worktree_dir: Path,
-    default_branch: Optional[str] = None,
-) -> str:
-    candidates: List[str] = []
-    if default_branch and default_branch.strip():
-        clean = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
-        if clean:
-            candidates.append(f"origin/{clean}")
-    try:
-        sym = subprocess.run(
-            ["git", "-C", str(worktree_dir), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5.0,
-        )
-        if sym.returncode == 0 and sym.stdout.strip().startswith("origin/"):
-            ref = sym.stdout.strip()
-            if ref not in candidates:
-                candidates.append(ref)
-    except (OSError, subprocess.TimeoutExpired):
-        pass  # rule0-ok: fall back to configured/conventional upstream refs on hook timeout
-    for fallback in ("origin/main", "origin/master"):
-        if fallback not in candidates:
-            candidates.append(fallback)
-    for cand in candidates:
-        try:
-            chk = subprocess.run(
-                ["git", "-C", str(worktree_dir), "rev-parse", "--verify", cand],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5.0,
-            )
-            if chk.returncode == 0:
-                return cand
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-    return candidates[0]
-
-
-def _branch_not_yet_landed_on_main(
-    worktree_dir: Path,
-    branch_name: str,
-    *,
-    default_branch: Optional[str] = None,
-) -> bool:
-    if not worktree_dir.exists():
-        return True
-    upstream_ref = _resolve_upstream_default_ref(worktree_dir, default_branch=default_branch)
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(worktree_dir), "merge-base", "--is-ancestor", "HEAD", upstream_ref],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5.0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return bool(branch_name)
-    if proc.returncode == 0:
-        return False
-    return bool(branch_name)
-
-
-def _parse_git_prefix(tokens: Sequence[str], base_dir: Path) -> Tuple[Path, Optional[str], Sequence[str]]:
-    seg_dir = base_dir
-    idx = 1
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok == "-C" and idx + 1 < len(tokens):
-            seg_dir = _resolve_cmd_dir(seg_dir, tokens[idx + 1])
-            idx += 2
-            continue
-        if tok in _GIT_GLOBAL_VALUE_FLAGS and idx + 1 < len(tokens):
-            idx += 2
-            continue
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        break
-    if idx >= len(tokens):
-        return seg_dir, None, ()
-    return seg_dir, tokens[idx], tokens[idx + 1 :]
-
-
-def _is_ff_only_git_merge(sub_args: Sequence[str]) -> bool:
-    has_ff_only = False
-    i = 0
-    while i < len(sub_args):
-        arg = sub_args[i]
-        if arg == "--":
-            break
-        if arg in _GIT_MERGE_VALUE_FLAGS:
-            i += 2
-            continue
-        if arg == "--ff-only":
-            has_ff_only = True
-        elif arg in ("--no-ff", "--ff", "--squash") or arg.startswith("--squash="):
-            return False
-        i += 1
-    return has_ff_only
-
-
-def check_pr_integration_command_guard(
-    cmd_line: str,
-    worktree_dir: Path,
-    *,
-    enforce_pr_integration: bool = True,
-    enforce_dependabot_gate: bool = True,
-    default_branch: Optional[str] = None,
-) -> Optional[str]:
-    """Enforce mechanical `--no-ff` integration train & Dependabot-first PR close invariants."""
-    if not enforce_pr_integration and not enforce_dependabot_gate:
-        return None
-    base_dir = Path(os.path.abspath(str(worktree_dir)))
-    if base_dir.exists():
-        base_dir = base_dir.resolve()
-    inline_branches: Dict[Path, str] = {}
-    created_inline: Set[Path] = set()
-
-    for tokens in _split_shell_commands(cmd_line):
-        exe = _exe_stem(tokens[0])
-        if exe == "git":
-            seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, base_dir)
-            if subcmd is None:
-                continue
-            if subcmd == "worktree" and sub_args and sub_args[0] == "add":
-                wt_args = sub_args[1:]
-                wt_branch: Optional[str] = None
-                for j, arg in enumerate(wt_args):
-                    if arg in ("-b", "-B") and j + 1 < len(wt_args):
-                        wt_branch = wt_args[j + 1]
-                        break
-                wt_pos = _extract_first_positional(wt_args, frozenset({"-b", "-B"}))
-                if wt_branch and wt_pos:
-                    wt_dir = _resolve_cmd_dir(seg_dir, wt_pos)
-                    inline_branches[wt_dir] = wt_branch
-                    created_inline.add(wt_dir)
-                continue
-            if subcmd in ("checkout", "switch"):
-                create_flags = ("-b", "-B") if subcmd == "checkout" else ("-c", "-C")
-                target_br: Optional[str] = None
-                for j, arg in enumerate(sub_args):
-                    if arg in create_flags and j + 1 < len(sub_args):
-                        target_br = sub_args[j + 1]
-                        created_inline.add(seg_dir)
-                        break
-                if target_br is None:
-                    if "--" in sub_args or any(a in _CHECKOUT_PATHSPEC_FLAGS for a in sub_args):
-                        continue
-                    target_br = _extract_first_positional(sub_args, frozenset())
-                if target_br:
-                    inline_branches[seg_dir] = target_br
-                continue
-            if enforce_pr_integration and subcmd == "merge" and any(
-                a == "--squash" or a.startswith("--squash=") for a in sub_args
-            ):
-                eff_br = inline_branches.get(seg_dir) or _resolve_git_branch(seg_dir)
-                if eff_br.startswith(("integrate/", "batch/")):
-                    return (
-                        f"[PR Integration Gate] Never run `git merge --squash` into `{eff_br}`: "
-                        "squashing rewrites constituent PR commit SHAs so GitHub will not auto-mark "
-                        "them as Merged. Use `git merge --no-ff` instead."
-                    )
-            continue
-
-        if exe == "gh":
-            gh_idx = 1
-            while gh_idx < len(tokens):
-                gtok = tokens[gh_idx]
-                if gtok in ("-R", "--repo", "--hostname") and gh_idx + 1 < len(tokens):
-                    gh_idx += 2
-                    continue
-                if gtok.startswith("-"):
-                    gh_idx += 1
-                    continue
-                break
-            if gh_idx + 1 >= len(tokens) or tokens[gh_idx] != "pr":
-                continue
-            pr_subcmd = tokens[gh_idx + 1]
-            pr_args = tokens[gh_idx + 2 :]
-            eff_br = inline_branches.get(base_dir) or _resolve_git_branch(base_dir)
-
-            if enforce_pr_integration and pr_subcmd == "merge":
-                has_squash = False
-                k = 0
-                while k < len(pr_args):
-                    atok = pr_args[k]
-                    if atok == "--":
-                        break
-                    if atok in _GH_PR_MERGE_VALUE_FLAGS:
-                        k += 2
-                        continue
-                    if atok == "--squash" or atok.startswith("--squash="):
-                        has_squash = True
-                        break
-                    if atok.startswith("-") and not atok.startswith("--") and "s" in atok[1:]:
-                        has_squash = True
-                        break
-                    k += 1
-                if has_squash:
-                    pr_target = _extract_first_positional(pr_args, _GH_PR_MERGE_VALUE_FLAGS)
-                    targets_train = (
-                        pr_target is not None and pr_target.startswith(("integrate/", "batch/"))
-                    ) or (pr_target is None and eff_br.startswith(("integrate/", "batch/")))
-                    if targets_train:
-                        label = pr_target or eff_br
-                        return (
-                            f"[PR Integration Gate] Never `--squash` integration train PR `{label}`. "
-                            "Promote via `git push origin HEAD:main` or `gh pr merge --merge`."
-                        )
-
-            elif enforce_dependabot_gate and pr_subcmd == "close":
-                close_target = _extract_first_positional(pr_args, _GH_PR_CLOSE_VALUE_FLAGS)
-                if _CONSOLIDATION_BRANCH_RE.search(eff_br) and close_target != eff_br:
-                    if base_dir in created_inline or _branch_not_yet_landed_on_main(
-                        base_dir, eff_br, default_branch=default_branch
-                    ):
-                        upstream_ref = _resolve_upstream_default_ref(base_dir, default_branch=default_branch)
-                        return (
-                            f"[Dependabot Consolidation Gate] Do not run `gh pr close` while `{eff_br}` "
-                            f"has not yet landed on `{upstream_ref}`. Merge into the default branch first so Dependabot "
-                            "auto-closes superseded PRs without muting future version alerts."
-                        )
-    return None
-
-
-def _is_git_repo_root(cand: Path) -> bool:
-    return cand.is_dir() and ((cand / ".git").exists() or (cand / "AGENTS.md").is_file())
-
-
-def classify_release_cmd(
-    cmd_line: str,
-    cmd_worktree: Path,
-    fallback_root: Path,
-    *,
-    config: Optional[ProjectConfig] = None,
-) -> Tuple[bool, bool, Path]:
-    """Classify a shell command into ``(is_mutating_release, force_full_sweep, audit_root)``."""
-    cfg = config if config is not None else load_config(fallback_root)
-    is_mutating = bool(_DEFAULT_MUTATING_RELEASE_CMD_RE.search(cmd_line))
-    force_full = False
-    for pat in cfg.rule0.mutating_release_patterns:
-        if re.search(pat, cmd_line, re.IGNORECASE):
-            is_mutating = True
-    for pat in cfg.rule0.full_sweep_patterns:
-        if re.search(pat, cmd_line, re.IGNORECASE):
-            is_mutating = True
-            force_full = True
-
-    audit_root = cmd_worktree if _is_git_repo_root(cmd_worktree) else fallback_root
-    locked_root = False
-    for tokens in _split_shell_commands(cmd_line):
-        exe = _exe_stem(tokens[0])
-        if exe == "git":
-            seg_dir, subcmd, sub_args = _parse_git_prefix(tokens, cmd_worktree)
-            is_ff_merge = subcmd == "merge" and _is_ff_only_git_merge(sub_args)
-            if _is_git_repo_root(seg_dir) and not is_ff_merge and not locked_root:
-                audit_root = seg_dir
-            if subcmd == "commit":
-                is_mutating = True
-                if _is_git_repo_root(seg_dir):
-                    audit_root = seg_dir
-                    locked_root = True
-            elif subcmd == "push":
-                is_mutating = True
-                force_full = True
-                if _is_git_repo_root(seg_dir):
-                    audit_root = seg_dir
-                    locked_root = True
-            elif subcmd == "merge":
-                if not is_ff_merge:
-                    is_mutating = True
-                    force_full = True
-                    if _is_git_repo_root(seg_dir):
-                        audit_root = seg_dir
-                        locked_root = True
-            elif subcmd == "rebase":
-                rebase_targets = {"main", "master"}
-                if cfg.worktree.default_branch:
-                    clean_default = (
-                        cfg.worktree.default_branch.removeprefix("origin/").removeprefix("refs/heads/").strip()
-                    )
-                    if clean_default:
-                        rebase_targets.add(clean_default)
-                if any(any(t in a for t in rebase_targets) for a in sub_args):
-                    is_mutating = True
-                    force_full = True
-                    if _is_git_repo_root(seg_dir):
-                        audit_root = seg_dir
-                        locked_root = True
-        elif exe == "gh":
-            if "pr" in tokens and "merge" in tokens:
-                is_mutating = True
-                force_full = True
-
-    return is_mutating, force_full, audit_root
 
 
 # ---------------------------------------------------------------------------
@@ -2481,7 +2087,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.stamp_diff:
         sha = compute_code_diff_sha256(root, config=cfg)
         for sp in _resolve_stamp_paths(root, args.artifact_dir):
-            sp.write_text(sha, encoding="utf-8")
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            tmp_sp = sp.with_name(f"{sp.name}.tmp.{os.getpid()}")
+            tmp_sp.write_text(sha, encoding="utf-8")
+            os.replace(tmp_sp, sp)
         print(f"Stamped diff SHA-256: {sha or '(clean)'}")
 
     if args.list_swallowers is not None:

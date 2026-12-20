@@ -1186,7 +1186,7 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             self.assertTrue(any("[LedgerPrecisionRecallF1Mismatch]" in v for v in viols), viols)
 
     def test_branch_not_yet_landed_resolves_origin_master(self) -> None:
-        from rule0.guard import _branch_not_yet_landed_on_main
+        from rule0._guard_hooks import branch_not_yet_landed_on_main
 
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
@@ -1202,12 +1202,12 @@ class TestRule0GuardDualProfile(unittest.TestCase):
 
             # Remove origin/HEAD so fallback must discover origin/master without origin/main
             subprocess.run(["git", "-C", str(work), "remote", "set-head", "origin", "-d"], check=True, capture_output=True)
-            self.assertFalse(_branch_not_yet_landed_on_main(work, "master"))
+            self.assertFalse(branch_not_yet_landed_on_main(work, "master"))
 
             subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/unmerged"], check=True, capture_output=True)
             (work / "extra.txt").write_text("x\n", encoding="utf-8")
             _git_commit_all(work, "unmerged")
-            self.assertTrue(_branch_not_yet_landed_on_main(work, "feat/unmerged"))
+            self.assertTrue(branch_not_yet_landed_on_main(work, "feat/unmerged"))
 
     def test_advise_suggests_test_timing_audit_when_unconfigured(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1244,6 +1244,71 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             rc = guard_main(["--check-diff", "--staged", "--base-ref", "origin/main"])
         self.assertEqual(rc, 2)
         self.assertIn("mutually exclusive", err_buf.getvalue())
+
+    def test_advise_detects_nested_and_named_dockerfiles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "rule0": {"scan_dirs": [], "check_dockerignore_airgap": False}}),
+                encoding="utf-8",
+            )
+            (root / ".venv").mkdir()
+            (root / ".venv" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            self.assertNotIn("dockerignore_airgap", [r["id"] for r in build_adoption_advice(root)["recommendations"]])
+
+            (root / "backend").mkdir()
+            (root / "backend" / "Dockerfile.prod").write_text("FROM python:3.12\n", encoding="utf-8")
+            recs = build_adoption_advice(root)["recommendations"]
+            self.assertIn("dockerignore_airgap", [r["id"] for r in recs])
+
+    def test_subprocess_timeout_and_max_module_lines_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir()
+            (root / "src").mkdir()
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "rule0": {
+                            "scan_dirs": ["src"],
+                            "strict_src_dirs": ["src"],
+                            "check_subprocess_timeout": True,
+                            "max_module_lines": 50,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "src" / "cmds.py").write_text(
+                "import subprocess\n"
+                "def f(kw):\n"
+                "    subprocess.run(['echo', 'bad'])\n"
+                "    subprocess.run(['echo', 'bad_none'], timeout=None)\n"
+                "    subprocess.run(['echo', 'ok'], timeout=5)\n"
+                "    subprocess.run(['echo', 'ok_exc'])  # rule0-ok: interactive\n"
+                "    subprocess.run(['echo', 'ok_kw'], **kw)\n",
+                encoding="utf-8",
+            )
+            long_body = "\n".join(f"X{i} = {i}" for i in range(60)) + "\n"
+            (root / "src" / "big.py").write_text(long_body, encoding="utf-8")
+
+            viols = audit_repo_rule0_invariants(root, use_cache=False)
+            self.assertTrue(any("[SubprocessNoTimeout]" in v and "cmds.py:3" in v for v in viols), viols)
+            self.assertTrue(any("[SubprocessNoTimeout]" in v and "cmds.py:4" in v for v in viols), viols)
+            self.assertFalse(any("cmds.py:5" in v or "cmds.py:6" in v or "cmds.py:7" in v for v in viols), viols)
+            self.assertTrue(any("[ModuleLineBudget]" in v and "big.py" in v for v in viols), viols)
+
+    def test_classify_release_cmd_rebase_avoids_domain_substring_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            is_mut, force_full, _ = classify_release_cmd("git rebase domain", root, root)
+            self.assertFalse(is_mut)
+            self.assertFalse(force_full)
+            is_mut2, force_full2, _ = classify_release_cmd("git rebase origin/main", root, root)
+            self.assertTrue(is_mut2)
+            self.assertTrue(force_full2)
 
 
 if __name__ == "__main__":

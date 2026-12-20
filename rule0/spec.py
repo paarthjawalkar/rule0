@@ -1,28 +1,26 @@
 """Fail-closed Spec-Driven Iterative Development (SDID) validator and deterministic index compiler.
 
-Pure Python standard library (`>= 3.12`) enforcing the 5-layer clean-room `spec/` architecture:
+Pure Python standard library (`>= 3.12`) enforcing the 5-layer clean-room `spec/` architecture
+plus optional Layer 6 Hazard / FMEA registries:
   1. `spec/architecture/system_graph.json` (acyclic DAG, tier allowlist, forbidden dependencies)
   2. `spec/schemas/*.schema.json` (finite JSON Schema objects with title, type, properties)
   3. `spec/capabilities/CAP-*.md` (YAML-subset frontmatter, required H2 sections, path-safe refs)
   4. `spec/decisions/DEC-*.md` (evidence_refs, reopen_triggers, anti_specs, ledger verification)
   5. `spec/contracts/` + deterministic compiled `spec/spec_graph.json` and `spec/SPEC_INDEX.md`
+  6. `spec/hazards/HAZ-*.md` *(optional)* (severity/status FMEA invariants, `--hazards`, `--context-for`)
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
-from dataclasses import dataclass
-import fnmatch
 import glob as globlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
-from urllib.parse import urlparse
 
 sys.dont_write_bytecode = True
 
@@ -31,6 +29,33 @@ if __package__ in (None, ""):
     if _THIS_ROOT not in sys.path:
         sys.path.insert(0, _THIS_ROOT)
 
+from rule0._spec_analysis import (
+    HAZARD_SEVERITY_ORDER as _HAZARD_SEVERITY_ORDER,
+    audit_spec_graph_imports_impl,
+    audit_spec_module_coverage_impl,
+    build_spec_context_from_validated,
+    group_hazards_by_node as _group_hazards_by_node,
+    match_module_glob,
+    md_cell as _md_cell,
+    render_context_markdown,
+    render_hazards_markdown,
+)
+from rule0._spec_yaml import (
+    ParsedMarkdownSpec,
+    SpecGuardError,
+    VALID_BLOCKING_FOR,
+    VALID_OPEN_QUESTION_KEYS,
+    collect_field as _collect_field,
+    ensure_path_inside_root as _ensure_path_inside_root,
+    load_json_object as _load_json_object,
+    normalize_ref_list as _normalize_ref_list,
+    parse_yaml_subset_frontmatter,
+    require_nonempty_str as _require_nonempty_str,
+    require_str_list as _require_str_list,
+    resolve_inside_root,
+    validate_blocking_for as _validate_blocking_for,
+    validate_tracking_issue as _validate_tracking_issue,
+)
 from rule0.config import ProjectConfig, load_config
 
 VALID_TIERS: frozenset[str] = frozenset(
@@ -56,13 +81,6 @@ VALID_HAZARD_SEVERITIES: frozenset[str] = frozenset(
         "low",
     }
 )
-
-_HAZARD_SEVERITY_ORDER: Dict[str, int] = {
-    "critical": 0,
-    "high": 1,
-    "medium": 2,
-    "low": 3,
-}
 
 VALID_HAZARD_STATUSES: frozenset[str] = frozenset(
     {
@@ -97,24 +115,6 @@ VALID_DECISION_STATUSES: frozenset[str] = frozenset(
     }
 )
 
-VALID_BLOCKING_FOR: frozenset[str] = frozenset(
-    {
-        "none",
-        "preprod",
-        "release",
-    }
-)
-
-VALID_OPEN_QUESTION_KEYS: frozenset[str] = frozenset(
-    {
-        "id",
-        "question",
-        "default_in_code",
-        "blocking_for",
-        "options",
-        "tracking_issue",
-    }
-)
 
 TYPED_EVIDENCE_PREFIXES: Tuple[str, ...] = (
     "run:",
@@ -178,507 +178,8 @@ NODE_REQUIRED_KEYS: Tuple[str, ...] = (
     "capabilities",
 )
 
-_YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
-_YAML_MAP_ENTRY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s+(.*)|\s*)$")
-_INT_RE = re.compile(r"^-?[0-9]+$")
-_FLOAT_RE = re.compile(r"^-?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+
 _HASH_DIGITS_RE = re.compile(r"^#[0-9]+$")
-_FORBIDDEN_UNQUOTED_PREFIXES = ("{", "[", "*", "&", "!", "|", ">", "@", "`")
-
-
-class SpecGuardError(ValueError):
-    """Raised fail-closed when spec parsing, validation, or path safety fails."""
-
-
-@dataclass(frozen=True)
-class ParsedMarkdownSpec:
-    """Parsed YAML-subset frontmatter and Markdown body."""
-
-    frontmatter: Dict[str, Any]
-    body: str
-    headings: Tuple[str, ...]
-
-
-def _reject_bad_json_constant(const_str: str) -> Any:
-    raise SpecGuardError(f"Non-finite JSON constant is forbidden: {const_str!r}")
-
-
-def _parse_finite_json_float(raw: str) -> float:
-    val = float(raw)
-    if not math.isfinite(val):
-        raise SpecGuardError(f"Non-finite JSON float overflow is forbidden: {raw!r}")
-    return val
-
-
-def _strip_inline_comment(raw: str) -> str:
-    """Strip unquoted `# ...` comment when preceded by whitespace or at index 0."""
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(raw):
-        if escaped:
-            escaped = False
-            continue
-        if in_double:
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-            continue
-        if in_single:
-            if ch == "'":
-                in_single = False
-            continue
-        if ch == '"':
-            in_double = True
-        elif ch == "'":
-            in_single = True
-        elif ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
-            return raw[:idx].rstrip()
-    return raw.rstrip()
-
-
-def _parse_quoted_string(raw: str, *, source: str, line_no: int) -> str:
-    quote = raw[0]
-    if len(raw) < 2 or raw[-1] != quote:
-        raise SpecGuardError(f"{source}:{line_no}: Unterminated quoted string {raw!r}")
-    inner = raw[1:-1]
-    if quote == "'":
-        if "'" in inner.replace("''", ""):
-            raise SpecGuardError(f"{source}:{line_no}: Invalid single-quoted string {raw!r}")
-        return inner.replace("''", "'")
-
-    out: List[str] = []
-    idx = 0
-    while idx < len(inner):
-        ch = inner[idx]
-        if ch == "\\":
-            idx += 1
-            if idx >= len(inner):
-                raise SpecGuardError(f"{source}:{line_no}: Trailing backslash in double-quoted string")
-            esc = inner[idx]
-            escape_map = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t", "/": "/"}
-            if esc not in escape_map:
-                raise SpecGuardError(f"{source}:{line_no}: Unsupported escape \\{esc} in double-quoted string")
-            out.append(escape_map[esc])
-        elif ch == '"':
-            raise SpecGuardError(f"{source}:{line_no}: Unescaped quote inside double-quoted string")
-        else:
-            out.append(ch)
-        idx += 1
-    return "".join(out)
-
-
-def _parse_yaml_scalar(raw: str, *, source: str, line_no: int) -> Any:
-    cleaned = _strip_inline_comment(raw).strip()
-    if not cleaned:
-        raise SpecGuardError(f"{source}:{line_no}: Expected scalar value, got empty expression")
-    if cleaned[0] in ('"', "'"):
-        return _parse_quoted_string(cleaned, source=source, line_no=line_no)
-    if cleaned[0] in _FORBIDDEN_UNQUOTED_PREFIXES:
-        raise SpecGuardError(f"{source}:{line_no}: Unsupported YAML construct starting with {cleaned[0]!r}")
-
-    lower = cleaned.lower()
-    if lower == "true":
-        return True
-    if lower == "false":
-        return False
-    if lower in ("null", "~"):
-        return None
-    if lower in ("nan", ".nan", "inf", "+inf", "-inf", ".inf", "+.inf", "-.inf"):
-        raise SpecGuardError(f"{source}:{line_no}: Non-finite numeric literal {cleaned!r} is forbidden")
-    if _INT_RE.match(cleaned):
-        return int(cleaned)
-    if _FLOAT_RE.match(cleaned):
-        val = float(cleaned)
-        if not math.isfinite(val):
-            raise SpecGuardError(f"{source}:{line_no}: Non-finite float {cleaned!r} is forbidden")
-        return val
-    return cleaned
-
-
-def _parse_inline_list(raw: str, *, source: str, line_no: int) -> List[Any]:
-    cleaned = _strip_inline_comment(raw).strip()
-    if not cleaned.startswith("[") or not cleaned.endswith("]"):
-        raise SpecGuardError(f"{source}:{line_no}: Malformed inline list {raw!r}")
-    inner = cleaned[1:-1].strip()
-    if not inner:
-        return []
-
-    tokens: List[str] = []
-    cur: List[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    for ch in inner:
-        if escaped:
-            cur.append(ch)
-            escaped = False
-            continue
-        if in_double:
-            cur.append(ch)
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_double = False
-            continue
-        if in_single:
-            cur.append(ch)
-            if ch == "'":
-                in_single = False
-            continue
-        if ch == '"':
-            in_double = True
-            cur.append(ch)
-        elif ch == "'":
-            in_single = True
-            cur.append(ch)
-        elif ch == ",":
-            tok = "".join(cur).strip()
-            if not tok:
-                raise SpecGuardError(f"{source}:{line_no}: Empty element in inline list {raw!r}")
-            tokens.append(tok)
-            cur = []
-        elif ch in ("[", "]", "{", "}"):
-            raise SpecGuardError(f"{source}:{line_no}: Nested collections are unsupported in inline list {raw!r}")
-        else:
-            cur.append(ch)
-
-    if in_single or in_double or escaped:
-        raise SpecGuardError(f"{source}:{line_no}: Unterminated quote in inline list {raw!r}")
-    last_tok = "".join(cur).strip()
-    if not last_tok:
-        raise SpecGuardError(f"{source}:{line_no}: Trailing comma in inline list {raw!r}")
-    tokens.append(last_tok)
-    return [_parse_yaml_scalar(tok, source=source, line_no=line_no) for tok in tokens]
-
-
-def _extract_h2_headings(body: str) -> Tuple[str, ...]:
-    headings: List[str] = []
-    fence: Optional[str] = None
-    for line in body.splitlines():
-        stripped = line.strip()
-        if fence is None:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                fence = stripped[:3]
-                continue
-            if stripped.startswith("## "):
-                headings.append(stripped)
-        else:
-            if stripped.startswith(fence):
-                fence = None
-    return tuple(headings)
-
-
-def _parse_flat_block_list(
-    fm_lines: Sequence[str],
-    start_idx: int,
-    *,
-    min_indent: int,
-    key: str,
-    source: str,
-) -> Tuple[List[Any], int]:
-    """Parse a flat `- scalar` block list whose lines are indented at least ``min_indent`` spaces."""
-    items: List[Any] = []
-    idx = start_idx
-    while idx < len(fm_lines):
-        sub_line = fm_lines[idx]
-        sub_no = idx + 2
-        if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
-            raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
-        sub_stripped = sub_line.strip()
-        if not sub_stripped or sub_stripped.startswith("#"):
-            idx += 1
-            continue
-        sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
-        if sub_indent < min_indent:
-            break
-        if sub_stripped.startswith("- "):
-            item_raw = sub_stripped[2:].strip()
-            if not item_raw:
-                raise SpecGuardError(f"{source}:{sub_no}: Empty block list item for key {key!r}")
-            items.append(_parse_yaml_scalar(item_raw, source=source, line_no=sub_no))
-            idx += 1
-            continue
-        if sub_stripped == "-":
-            raise SpecGuardError(f"{source}:{sub_no}: Empty block list item '-' for key {key!r}")
-        raise SpecGuardError(
-            f"{source}:{sub_no}: Nested mappings/blocks are unsupported under {key!r}: {sub_line!r}"
-        )
-    if not items:
-        raise SpecGuardError(f"{source}:{start_idx + 1}: Key {key!r} has empty value and no '- item' list")
-    return items, idx
-
-
-def _parse_mapping_list_item(
-    fm_lines: Sequence[str],
-    idx: int,
-    *,
-    dash_indent: int,
-    first_key: str,
-    first_val_raw: str,
-    key_indent: int,
-    parent_key: str,
-    source: str,
-) -> Tuple[Dict[str, Any], int]:
-    """Parse a single `- key: value` flat mapping item inside a YAML-subset block list."""
-    item_dict: Dict[str, Any] = {}
-
-    def _assign_entry(entry_key: str, entry_val_raw: str, cur_idx: int) -> int:
-        line_no = cur_idx + 2
-        if entry_key in item_dict:
-            raise SpecGuardError(
-                f"{source}:{line_no}: Duplicate key {entry_key!r} inside list item for {parent_key!r}"
-            )
-        val_nc = _strip_inline_comment(entry_val_raw).strip()
-        if val_nc == "":
-            sub_items, next_idx = _parse_flat_block_list(
-                fm_lines,
-                cur_idx + 1,
-                min_indent=key_indent + 1,
-                key=f"{parent_key}.{entry_key}",
-                source=source,
-            )
-            item_dict[entry_key] = sub_items
-            return next_idx
-        if val_nc.startswith("["):
-            item_dict[entry_key] = _parse_inline_list(entry_val_raw, source=source, line_no=line_no)
-        else:
-            item_dict[entry_key] = _parse_yaml_scalar(entry_val_raw, source=source, line_no=line_no)
-        return cur_idx + 1
-
-    idx = _assign_entry(first_key, first_val_raw, idx)
-    while idx < len(fm_lines):
-        sub_line = fm_lines[idx]
-        sub_no = idx + 2
-        if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
-            raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
-        sub_stripped = sub_line.strip()
-        if not sub_stripped or sub_stripped.startswith("#"):
-            idx += 1
-            continue
-        sub_indent = len(sub_line) - len(sub_line.lstrip(" "))
-        if sub_indent <= dash_indent:
-            break
-        if sub_indent != key_indent:
-            raise SpecGuardError(
-                f"{source}:{sub_no}: Unexpected indentation in mapping item for {parent_key!r}: {sub_line!r}"
-            )
-        entry_match = _YAML_MAP_ENTRY_RE.match(sub_stripped)
-        if not entry_match:
-            raise SpecGuardError(
-                f"{source}:{sub_no}: Expected 'key: value' inside mapping item for {parent_key!r}: {sub_line!r}"
-            )
-        idx = _assign_entry(entry_match.group(1), entry_match.group(2) or "", idx)
-    return item_dict, idx
-
-
-def parse_yaml_subset_frontmatter(text: str, *, source: str = "<markdown>") -> ParsedMarkdownSpec:
-    """Parse strict YAML-subset frontmatter (flat scalars, lists, and lists of flat mappings)."""
-    cleaned = text[1:] if text.startswith("\ufeff") else text
-    lines = cleaned.splitlines()
-    if not lines or lines[0].rstrip() != "---":
-        raise SpecGuardError(f"{source}:1: Missing opening '---' YAML frontmatter delimiter on line 1")
-
-    close_idx: Optional[int] = None
-    for idx in range(1, len(lines)):
-        if lines[idx].rstrip() == "---":
-            close_idx = idx
-            break
-    if close_idx is None:
-        raise SpecGuardError(f"{source}:1: Unclosed YAML frontmatter (missing closing '---')")
-
-    fm_lines = lines[1:close_idx]
-    body = "\n".join(lines[close_idx + 1 :])
-    data: Dict[str, Any] = {}
-
-    idx = 0
-    while idx < len(fm_lines):
-        raw_line = fm_lines[idx]
-        line_no = idx + 2
-        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
-            raise SpecGuardError(f"{source}:{line_no}: Tab indentation is forbidden in YAML frontmatter")
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            idx += 1
-            continue
-        if raw_line.startswith(" "):
-            raise SpecGuardError(f"{source}:{line_no}: Unexpected indented line outside a list block: {raw_line!r}")
-
-        match = _YAML_KEY_RE.match(raw_line)
-        if not match:
-            raise SpecGuardError(f"{source}:{line_no}: Malformed YAML frontmatter line {raw_line!r}")
-        key = match.group(1)
-        val_raw = match.group(2)
-        if key in data:
-            raise SpecGuardError(f"{source}:{line_no}: Duplicate frontmatter key {key!r}")
-
-        val_no_comment = _strip_inline_comment(val_raw).strip()
-        if val_no_comment == "":
-            items: List[Any] = []
-            saw_mapping = False
-            saw_scalar = False
-            idx += 1
-            while idx < len(fm_lines):
-                sub_line = fm_lines[idx]
-                sub_no = idx + 2
-                if "\t" in sub_line[: len(sub_line) - len(sub_line.lstrip(" \t"))]:
-                    raise SpecGuardError(f"{source}:{sub_no}: Tab indentation is forbidden in YAML frontmatter")
-                sub_stripped = sub_line.strip()
-                if not sub_stripped or sub_stripped.startswith("#"):
-                    idx += 1
-                    continue
-                if sub_stripped.startswith("- "):
-                    after_dash = sub_stripped[2:]
-                    item_raw = after_dash.strip()
-                    if not item_raw:
-                        raise SpecGuardError(f"{source}:{sub_no}: Empty block list item for key {key!r}")
-                    map_match = _YAML_MAP_ENTRY_RE.match(item_raw)
-                    if map_match:
-                        if saw_scalar:
-                            raise SpecGuardError(
-                                f"{source}:{sub_no}: Cannot mix scalar and mapping items under list key {key!r}"
-                            )
-                        saw_mapping = True
-                        dash_indent = len(sub_line) - len(sub_line.lstrip(" "))
-                        lead_after_dash = len(after_dash) - len(after_dash.lstrip(" "))
-                        key_indent = dash_indent + 2 + lead_after_dash
-                        item_dict, idx = _parse_mapping_list_item(
-                            fm_lines,
-                            idx,
-                            dash_indent=dash_indent,
-                            first_key=map_match.group(1),
-                            first_val_raw=map_match.group(2) or "",
-                            key_indent=key_indent,
-                            parent_key=key,
-                            source=source,
-                        )
-                        items.append(item_dict)
-                        continue
-                    if saw_mapping:
-                        raise SpecGuardError(
-                            f"{source}:{sub_no}: Cannot mix mapping and scalar items under list key {key!r}"
-                        )
-                    saw_scalar = True
-                    items.append(_parse_yaml_scalar(item_raw, source=source, line_no=sub_no))
-                    idx += 1
-                    continue
-                if sub_stripped == "-":
-                    raise SpecGuardError(f"{source}:{sub_no}: Empty block list item '-' for key {key!r}")
-                if sub_line.startswith(" "):
-                    raise SpecGuardError(
-                        f"{source}:{sub_no}: Nested mappings/blocks are unsupported under {key!r}: {sub_line!r}"
-                    )
-                break
-            if not items:
-                raise SpecGuardError(f"{source}:{line_no}: Key {key!r} has empty value and no '- item' list")
-            data[key] = items
-            continue
-
-        if val_no_comment.startswith("["):
-            data[key] = _parse_inline_list(val_raw, source=source, line_no=line_no)
-        else:
-            data[key] = _parse_yaml_scalar(val_raw, source=source, line_no=line_no)
-        idx += 1
-
-    return ParsedMarkdownSpec(frontmatter=data, body=body, headings=_extract_h2_headings(body))
-
-
-def _ensure_path_inside_root(candidate: Path, repo_root: Path, *, source: str) -> Tuple[Path, str]:
-    """Verify ``candidate`` (including symlinks) resolves strictly inside ``repo_root``."""
-    root_res = repo_root.resolve()
-    resolved = candidate.resolve()
-    try:
-        rel = resolved.relative_to(root_res).as_posix()
-    except ValueError as exc:
-        raise SpecGuardError(f"{source}: Path {candidate} escapes repo_root") from exc
-    return resolved, rel
-
-
-def resolve_inside_root(raw_path: str, repo_root: Path, *, field: str, source: str) -> Path:
-    """Resolve a repo-relative path strictly inside ``repo_root`` (fail-closed path-traversal guard)."""
-    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
-        raise SpecGuardError(f"{source}: Field {field!r} contains invalid path {raw_path!r}")
-    candidate_str = raw_path.strip()
-    cand = Path(candidate_str)
-    if cand.is_absolute() or (len(candidate_str) >= 2 and candidate_str[1] == ":"):
-        raise SpecGuardError(f"{source}: Field {field!r} must be repo-relative, got {raw_path!r}")
-    resolved, _ = _ensure_path_inside_root(repo_root.resolve() / cand, repo_root, source=f"{source} ({field})")
-    return resolved
-
-
-def _require_nonempty_str(val: Any, *, field: str, source: str) -> str:
-    if not isinstance(val, str) or not val.strip():
-        raise SpecGuardError(f"{source}: Field {field!r} must be a non-empty string")
-    return val.strip()
-
-
-def _require_str_list(val: Any, *, field: str, source: str, allow_empty: bool = True) -> List[str]:
-    if not isinstance(val, list):
-        raise SpecGuardError(f"{source}: Field {field!r} must be a list of strings")
-    out: List[str] = []
-    for item in val:
-        if not isinstance(item, str) or not item.strip():
-            raise SpecGuardError(f"{source}: Field {field!r} must contain only non-empty strings, got {item!r}")
-        out.append(item.strip())
-    if not allow_empty and not out:
-        raise SpecGuardError(f"{source}: Field {field!r} must be a non-empty list")
-    return out
-
-
-def _normalize_ref_list(val: Any, *, field: str, source: str) -> List[str]:
-    if not isinstance(val, list):
-        raise SpecGuardError(f"{source}: Field {field!r} must be a list of issue/PR IDs")
-    out: List[str] = []
-    for item in val:
-        if isinstance(item, bool):
-            raise SpecGuardError(f"{source}: Field {field!r} cannot contain boolean {item!r}")
-        if isinstance(item, int):
-            if item <= 0:
-                raise SpecGuardError(f"{source}: Field {field!r} integer ID must be > 0, got {item}")
-            out.append(str(item))
-        elif isinstance(item, str) and item.strip():
-            s = item.strip()
-            if _HASH_DIGITS_RE.match(s):
-                s = s[1:]
-            out.append(s)
-        else:
-            raise SpecGuardError(f"{source}: Field {field!r} contains invalid ref {item!r}")
-    return out
-
-
-def _collect_field(
-    fn: Any,
-    *args: Any,
-    errors: List[str],
-    prefix: str,
-    default: Any = None,
-    **kwargs: Any,
-) -> Tuple[bool, Any]:
-    try:
-        return True, fn(*args, **kwargs)
-    except SpecGuardError as exc:
-        errors.append(f"{prefix} {exc}")
-        return False, default
-
-
-def _load_json_object(path: Path, *, source: str) -> Dict[str, Any]:
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SpecGuardError(f"{source}: Unreadable JSON file: {exc}") from exc
-    try:
-        parsed = json.loads(
-            raw,
-            parse_constant=_reject_bad_json_constant,
-            parse_float=_parse_finite_json_float,
-        )
-    except json.JSONDecodeError as exc:
-        raise SpecGuardError(f"{source}: Malformed JSON: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise SpecGuardError(f"{source}: Top-level JSON value must be an object")
-    return parsed
-
 
 def _validate_system_graph(
     spec_path: Path,
@@ -1037,40 +538,6 @@ def _validate_decision_evidence_refs(
             )
 
 
-def _validate_tracking_issue(val: Any, *, field: str, source: str) -> str:
-    if isinstance(val, bool):
-        raise SpecGuardError(f"{source}: Field {field!r} cannot be a boolean")
-    if isinstance(val, int):
-        if val <= 0:
-            raise SpecGuardError(f"{source}: Field {field!r} integer issue ID must be > 0, got {val}")
-        return str(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            raise SpecGuardError(
-                f"{source}: Field {field!r} must be a non-empty issue number, ticket key, or http(s) URL"
-            )
-        if _ISSUE_OR_PR_REF_RE.match(s):
-            return s[1:] if _HASH_DIGITS_RE.match(s) else s
-        if _TICKET_KEY_RE.match(s):
-            return s
-        parsed = urlparse(s)
-        if parsed.scheme in ("http", "https") and parsed.netloc and not any(ch.isspace() for ch in s):
-            return s
-        raise SpecGuardError(
-            f"{source}: Field {field!r} must be a positive issue ID, owner/repo#N, "
-            f"ticket key (e.g. ENG-142 / bd-a1b2), or http(s) URL, got {val!r}"
-        )
-    raise SpecGuardError(f"{source}: Field {field!r} must be a positive integer or string, got {type(val).__name__}")
-
-
-def _validate_blocking_for(val: Any, *, field: str, source: str) -> str:
-    s = _require_nonempty_str(val, field=field, source=source)
-    if s not in VALID_BLOCKING_FOR:
-        raise SpecGuardError(f"{source}: Invalid {field} {s!r}; allowed={sorted(VALID_BLOCKING_FOR)}")
-    return s
-
-
 def _validate_decision_pending_fields(
     fm: Mapping[str, Any],
     *,
@@ -1389,24 +856,26 @@ def _resolve_ledger_paths(
     cfg: Optional[ProjectConfig] = None,
     errors: List[str],
 ) -> Optional[List[Path]]:
-    raw_specs: List[str | Path] = []
+    raw_specs: List[Tuple[str | Path, bool]] = []
     if ledger_path is not None:
-        raw_specs.append(ledger_path)
-    raw_specs.extend(ledger_paths)
+        raw_specs.append((ledger_path, False))
+    for lp in ledger_paths:
+        raw_specs.append((lp, False))
 
     if not raw_specs and verify_ledger:
         eff_cfg = cfg if cfg is not None else load_config(root)
         if eff_cfg.spec.ledger_paths:
-            raw_specs.extend(eff_cfg.spec.ledger_paths)
+            for lp in eff_cfg.spec.ledger_paths:
+                raw_specs.append((lp, True))
         else:
-            raw_specs.append(eff_cfg.ledger.default_ledger_relpath)
+            raw_specs.append((eff_cfg.ledger.default_ledger_relpath, True))
 
     if not raw_specs:
         return None
 
     resolved_files: List[Path] = []
     seen: Set[Path] = set()
-    for raw in raw_specs:
+    for raw, confine_to_root in raw_specs:
         raw_str = str(raw)
         if any(ch in raw_str for ch in ("*", "?", "[")):
             pattern = raw_str if os.path.isabs(raw_str) else str(root / raw_str)
@@ -1415,6 +884,12 @@ def _resolve_ledger_paths(
                 errors.append(f"[Ledger] Ledger glob pattern matched 0 files: {raw_str!r}")
                 continue
             for m in matches:
+                if confine_to_root:
+                    try:
+                        _ensure_path_inside_root(m, root, source="spec.ledger_paths")
+                    except SpecGuardError as exc:
+                        errors.append(f"[Ledger] {exc}")
+                        continue
                 if m not in seen:
                     seen.add(m)
                     resolved_files.append(m)
@@ -1424,6 +899,12 @@ def _resolve_ledger_paths(
                 cand = (root / cand).resolve()
             else:
                 cand = cand.resolve()
+            if confine_to_root:
+                try:
+                    _ensure_path_inside_root(cand, root, source="spec.ledger_paths")
+                except SpecGuardError as exc:
+                    errors.append(f"[Ledger] {exc}")
+                    continue
             if not cand.is_file():
                 errors.append(f"[Ledger] Ledger file does not exist: {cand}")
                 continue
@@ -1817,10 +1298,6 @@ def validate_spec(
     }
 
 
-def _md_cell(val: str) -> str:
-    return val.replace("|", "\\|").replace("\n", " ").strip()
-
-
 def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
     """Deterministically render `(spec_graph.json, SPEC_INDEX.md)` strings from validated spec state."""
     if not validated.get("ok"):
@@ -2015,45 +1492,6 @@ def render_compiled_index(validated: Mapping[str, Any]) -> Tuple[str, str]:
     return graph_json, "\n".join(lines)
 
 
-def _group_hazards_by_node(hazards_map: Mapping[str, Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
-    by_node: Dict[str, List[Dict[str, Any]]] = {}
-    for haz in hazards_map.values():
-        for nid in haz.get("affected_nodes") or ():
-            by_node.setdefault(nid, []).append(dict(haz))
-    for nid in by_node:
-        by_node[nid].sort(key=lambda h: (_HAZARD_SEVERITY_ORDER.get(h["severity"], 99), h["id"]))
-    return {nid: by_node[nid] for nid in sorted(by_node)}
-
-
-def render_hazards_markdown(validated: Mapping[str, Any]) -> str:
-    """Render a subsystem-grouped Hazard / FMEA safety-case Markdown table."""
-    hazards_map = validated.get("hazards") or {}
-    if not hazards_map:
-        return "OK: 0 hazards registered."
-    by_node = _group_hazards_by_node(hazards_map)
-    lines: List[str] = [f"# Hazard / FMEA Safety-Case Readout ({len(hazards_map)} hazards)", ""]
-    for nid, items in by_node.items():
-        lines.extend(
-            [
-                f"## Node: `{nid}`",
-                "",
-                "| ID | Severity | Status | Title | Mitigated By | Contracts | Verification Tests | Tracking Issues |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-            ]
-        )
-        for haz in items:
-            lines.append(
-                f"| `{_md_cell(haz['id'])}` | `{_md_cell(haz['severity'])}` | `{_md_cell(haz['status'])}` | "
-                f"{_md_cell(haz['title'])} | "
-                f"{_md_cell(', '.join(haz['mitigated_by_decisions']) or '-')} | "
-                f"{_md_cell(', '.join(haz['mitigating_contracts']) or '-')} | "
-                f"{_md_cell(', '.join(haz['verification_tests']) or '-')} | "
-                f"{_md_cell(', '.join(haz['tracking_issues']) or '-')} |"
-            )
-        lines.append("")
-    return "\n".join(lines).rstrip()
-
-
 def compile_index(
     repo_root: Path,
     *,
@@ -2090,8 +1528,19 @@ def compile_index(
     except SpecGuardError as exc:
         return {"ok": False, "errors": [f"[CompileIndex] {exc}"], "written": []}
 
-    graph_out.write_text(graph_json, encoding="utf-8")
-    index_out.write_text(index_md, encoding="utf-8")
+    for out_path, content in ((graph_out, graph_json), (index_out, index_md)):
+        fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_path, out_path)
+        except Exception:  # rule0-ok: clean up temp index file before re-raising
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass  # rule0-ok: best-effort cleanup while propagating original error
+            raise
     return {
         "ok": True,
         "errors": [],
@@ -2154,215 +1603,19 @@ def check_index_fresh(
     return {"ok": not errors, "errors": errors, "stale_files": stale}
 
 
-def _glob_star_repl(match: re.Match[str]) -> str:
-    tok = match.group(0)
-    if tok == r"\*\*/":
-        return r"(?:[^/]+/)*"
-    if tok == r"\*\*":
-        return r".*"
-    if tok == r"\*":
-        return r"[^/]*"
-    return r"[^/]"
-
-
-def match_module_glob(rel_posix: str, pattern: str) -> bool:
-    """Match a repo-relative POSIX path against a glob pattern (`**/`, `/**`, `*`, `?`)."""
-    norm = rel_posix.replace("\\", "/").lstrip("./")
-    pat = pattern.replace("\\", "/").strip().lstrip("./")
-    if not pat:
-        return False
-    if pat.endswith("/**"):
-        prefix = pat[:-3].rstrip("/")
-        return norm == prefix or norm.startswith(prefix + "/")
-    if "**" in pat:
-        regex = "^" + re.sub(r"\\\*\\\*/|\\\*\\\*|\\\*|\\\?", _glob_star_repl, re.escape(pat)) + "$"
-        return bool(re.match(regex, norm))
-    return fnmatch.fnmatch(norm, pat)
-
-
-def _walk_spec_source_files(
-    base_dir: Path,
-    skip_dirs: Set[str],
-    extensions: Sequence[str] = (".py",),
-) -> List[Path]:
-    found: List[Path] = []
-    if not base_dir.is_dir():
-        return found
-    ext_set = {ext.lower() for ext in extensions}
-    for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in skip_dirs and not (Path(dirpath) / d).is_symlink()
-        )
-        for fn in sorted(filenames):
-            if Path(fn).suffix.lower() in ext_set:
-                cand = Path(dirpath) / fn
-                if not cand.is_symlink():
-                    found.append(cand)
-    return found
-
-
-def _walk_spec_py_files(base_dir: Path, skip_dirs: Set[str]) -> List[Path]:
-    return _walk_spec_source_files(base_dir, skip_dirs, (".py",))
-
-
-def _module_to_candidate_relpaths(
-    mod_name: str,
-    source_roots: Sequence[str] = (),
-) -> Tuple[str, ...]:
-    parts = [p for p in mod_name.split(".") if p]
-    if not parts:
-        return ()
-    joined = "/".join(parts)
-    candidates: List[str] = [f"{joined}.py", f"{joined}/__init__.py"]
-    seen: Set[str] = set(candidates)
-    for raw_root in source_roots:
-        prefix = str(raw_root or "").replace("\\", "/").strip("/")
-        if not prefix or prefix == ".":
-            continue
-        for cand in (f"{prefix}/{joined}.py", f"{prefix}/{joined}/__init__.py"):
-            if cand not in seen:
-                seen.add(cand)
-                candidates.append(cand)
-    return tuple(candidates)
-
-
-def _resolve_relative_import_module(file_rel_posix: str, level: int, module: Optional[str]) -> str:
-    parts = file_rel_posix.replace("\\", "/").split("/")
-    if not parts:
-        return module or ""
-    pkg_parts = parts[:-1]
-    if level > 1:
-        trim = level - 1
-        pkg_parts = pkg_parts[:-trim] if trim <= len(pkg_parts) else []
-    if module:
-        return ".".join([*pkg_parts, module]) if pkg_parts else module
-    return ".".join(pkg_parts)
-
-
 def audit_spec_graph_imports(
     repo_root: Path,
     *,
     spec_dir: Optional[str] = None,
     config: Optional[ProjectConfig] = None,
 ) -> List[str]:
-    """Enforce `spec/architecture/system_graph.json` `forbidden_deps` against real Python AST imports.
-
-    Nodes with `module_globs` map source files under `config.rule0.scan_dirs` to architectural nodes.
-    Any Python import from a file owned by node A into a module owned by node B where B is in A's
-    `forbidden_deps` fails closed unless annotated with `# rule0-ok:`.
-    """
-    root = Path(repo_root).resolve()
-    cfg = config if config is not None else load_config(root)
-    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
-    errors: List[str] = []
-
-    try:
-        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="graph_imports")
-    except SpecGuardError as exc:
-        return [f"[SpecGraphImports] {exc}"]
-    if not spec_path.is_dir():
-        return [f"[SpecGraphImports] Spec directory does not exist: {eff_spec_dir}"]
-
-    spec_rel = spec_path.relative_to(root).as_posix()
-    nodes_by_id = _validate_system_graph(spec_path, root, spec_rel, errors)
-    if errors:
-        return errors
-
-    node_globs: Dict[str, Tuple[str, ...]] = {
-        nid: tuple(node.get("module_globs") or ())
-        for nid, node in nodes_by_id.items()
-        if node.get("module_globs")
-    }
-    if not node_globs:
-        return []
-
-    def _matching_nodes(rel_posix: str) -> Set[str]:
-        matched: Set[str] = set()
-        for nid, globs in node_globs.items():
-            if any(match_module_glob(rel_posix, g) for g in globs):
-                matched.add(nid)
-        return matched
-
-    skip_dirs = set(cfg.rule0.skip_dirs)
-    seen: Set[Path] = set()
-    py_files: List[Path] = []
-    for raw_dir in cfg.rule0.scan_dirs:
-        base = (root / raw_dir).resolve()
-        if base.is_file() and base.suffix == ".py" and base not in seen:
-            seen.add(base)
-            py_files.append(base)
-        elif base.is_dir():
-            for fp in _walk_spec_source_files(base, skip_dirs, (".py",)):
-                if fp not in seen:
-                    seen.add(fp)
-                    py_files.append(fp)
-
-    source_roots: List[str] = []
-    for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
-        norm_root = str(raw_src_root or "").replace("\\", "/").strip("/")
-        if norm_root and norm_root != "." and norm_root not in source_roots:
-            source_roots.append(norm_root)
-
-    violations: List[str] = []
-    for fp in sorted(py_files):
-        rel = fp.relative_to(root).as_posix()
-        src_nodes = _matching_nodes(rel)
-        if not src_nodes:
-            continue
-        forbidden_targets: Dict[str, Set[str]] = {}
-        for sn in src_nodes:
-            fdeps = set(nodes_by_id[sn].get("forbidden_deps") or ())
-            if fdeps:
-                forbidden_targets[sn] = fdeps
-        if not forbidden_targets:
-            continue
-
-        text = fp.read_text(encoding="utf-8-sig", errors="replace")
-        lines = text.splitlines()
-        try:
-            tree = ast.parse(text, filename=rel)
-        except SyntaxError as exc:
-            violations.append(f"[SpecGraphImports] SyntaxError in {rel}:{exc.lineno}: {exc.msg}")
-            continue
-
-        for node in ast.walk(tree):
-            imported_mods: List[Tuple[int, str]] = []
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported_mods.append((node.lineno, alias.name))
-            elif isinstance(node, ast.ImportFrom):
-                lvl = int(getattr(node, "level", 0) or 0)
-                base_mod = (
-                    _resolve_relative_import_module(rel, lvl, node.module)
-                    if lvl > 0
-                    else (node.module or "")
-                )
-                if base_mod:
-                    imported_mods.append((node.lineno, base_mod))
-                    for alias in node.names:
-                        if alias.name != "*":
-                            imported_mods.append((node.lineno, f"{base_mod}.{alias.name}"))
-
-            for lineno, mod in imported_mods:
-                line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
-                if _RULE0_OK_RE.search(line_txt):
-                    continue
-                dst_nodes: Set[str] = set()
-                for cand_rel in _module_to_candidate_relpaths(mod, source_roots=source_roots):
-                    dst_nodes.update(_matching_nodes(cand_rel))
-                if not dst_nodes:
-                    continue
-                for sn, fdeps in sorted(forbidden_targets.items()):
-                    hit_nodes = sorted(dst_nodes & fdeps)
-                    for dn in hit_nodes:
-                        msg = (
-                            f"[SpecForbiddenImport] {rel}:{lineno} (node '{sn}') imports `{mod}` "
-                            f"(node '{dn}'), which is forbidden by {spec_rel}/architecture/system_graph.json"
-                        )
-                        if msg not in violations:
-                            violations.append(msg)
-
-    return violations
+    """Enforce `spec/architecture/system_graph.json` `forbidden_deps` against real Python AST imports."""
+    return audit_spec_graph_imports_impl(
+        repo_root,
+        validate_system_graph_fn=_validate_system_graph,
+        spec_dir=spec_dir,
+        config=config,
+    )
 
 
 def audit_spec_module_coverage(
@@ -2372,119 +1625,14 @@ def audit_spec_module_coverage(
     config: Optional[ProjectConfig] = None,
     check_ambiguous: Optional[bool] = None,
 ) -> List[str]:
-    """Fail closed when source modules under `rule0.strict_src_dirs` lack `system_graph.json` ownership.
-
-    Every source file matching `spec.source_extensions` (default `[".py"]`) under
-    `config.rule0.strict_src_dirs` (excluding `spec.module_coverage_ignore_globs`) must match
-    at least one node's `module_globs` in `spec/architecture/system_graph.json`.
-    When `check_ambiguous` (or `config.spec.enforce_unique_module_ownership`) is True, modules matching
-    more than one node also fail closed with `[SpecAmbiguousModuleOwnership]`.
-    """
-    root = Path(repo_root).resolve()
-    cfg = config if config is not None else load_config(root)
-    eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
-    errors: List[str] = []
-
-    try:
-        spec_path = resolve_inside_root(eff_spec_dir, root, field="spec_dir", source="module_coverage")
-    except SpecGuardError as exc:
-        return [f"[SpecModuleCoverage] {exc}"]
-    if not spec_path.is_dir():
-        return [f"[SpecModuleCoverage] Spec directory does not exist: {eff_spec_dir}"]
-
-    spec_rel = spec_path.relative_to(root).as_posix()
-    nodes_by_id = _validate_system_graph(spec_path, root, spec_rel, errors)
-    if errors:
-        return errors
-
-    node_globs: Dict[str, Tuple[str, ...]] = {
-        nid: tuple(nodes_by_id[nid].get("module_globs") or ())
-        for nid in sorted(nodes_by_id)
-        if nodes_by_id[nid].get("module_globs")
-    }
-
-    skip_dirs = set(cfg.rule0.skip_dirs)
-    source_exts = {ext.lower() for ext in cfg.spec.source_extensions}
-    seen: Set[Path] = set()
-    source_files: List[Tuple[str, Path]] = []
-    for raw_dir in cfg.rule0.strict_src_dirs:
-        base = (root / raw_dir).resolve()
-        candidates: List[Path] = []
-        if base.is_file() and base.suffix.lower() in source_exts:
-            candidates.append(base)
-        elif base.is_dir():
-            candidates.extend(_walk_spec_source_files(base, skip_dirs, cfg.spec.source_extensions))
-        for fp in candidates:
-            if fp in seen:
-                continue
-            try:
-                rel = fp.relative_to(root).as_posix()
-            except ValueError:
-                errors.append(f"[SpecModuleCoverage] Source file escapes repo_root: {fp}")
-                continue
-            seen.add(fp)
-            source_files.append((rel, fp))
-
-    if errors:
-        return errors
-
-    ignore_globs = cfg.spec.module_coverage_ignore_globs
-    eff_check_ambiguous = (
-        cfg.spec.enforce_unique_module_ownership if check_ambiguous is None else bool(check_ambiguous)
+    """Fail closed when source modules under `rule0.strict_src_dirs` lack `system_graph.json` ownership."""
+    return audit_spec_module_coverage_impl(
+        repo_root,
+        validate_system_graph_fn=_validate_system_graph,
+        spec_dir=spec_dir,
+        config=config,
+        check_ambiguous=check_ambiguous,
     )
-
-    source_roots: List[str] = []
-    for raw_src_root in (*cfg.rule0.strict_src_dirs, *cfg.rule0.scan_dirs):
-        norm_root = str(raw_src_root or "").replace("\\", "/").strip("/")
-        if norm_root and norm_root != "." and norm_root not in source_roots:
-            source_roots.append(norm_root)
-
-    violations: List[str] = []
-    for rel, _fp in sorted(source_files, key=lambda item: item[0]):
-        if any(match_module_glob(rel, pat) for pat in ignore_globs):
-            continue
-        matched_nodes = sorted(
-            nid for nid, globs in node_globs.items() if any(match_module_glob(rel, g) for g in globs)
-        )
-        if not matched_nodes:
-            violations.append(
-                f"[SpecModuleCoverage] {rel} matches 0 nodes in {spec_rel}/architecture/system_graph.json "
-                "(register in a node's module_globs or exclude via spec.module_coverage_ignore_globs)"
-            )
-        elif eff_check_ambiguous and len(matched_nodes) > 1:
-            violations.append(
-                f"[SpecAmbiguousModuleOwnership] {rel} matches {len(matched_nodes)} nodes in "
-                f"{spec_rel}/architecture/system_graph.json: {matched_nodes}"
-            )
-
-    return violations
-
-
-def _compact_node_summary(node: Mapping[str, Any]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {
-        "id": node["id"],
-        "name": node["name"],
-        "tier": node["tier"],
-        "purpose": node["purpose"],
-    }
-    if node.get("module_globs"):
-        out["module_globs"] = list(node["module_globs"])
-    return out
-
-
-def _resolve_context_target_path(raw_target: str, root: Path) -> str:
-    """Resolve a target path strictly inside ``root`` without requiring it to exist on disk."""
-    if "\x00" in raw_target:
-        raise SpecGuardError(f"Target {raw_target!r} contains NUL byte")
-    cand = Path(raw_target)
-    if cand.is_absolute() or (len(raw_target) >= 2 and raw_target[1] == ":"):
-        resolved = cand.resolve()
-        try:
-            return resolved.relative_to(root).as_posix()
-        except ValueError as exc:
-            raise SpecGuardError(f"Target {raw_target!r} escapes repo_root") from exc
-    resolved = resolve_inside_root(raw_target, root, field="context_for", source="ContextQuery")
-    return resolved.relative_to(root).as_posix()
 
 
 def query_spec_context(
@@ -2499,13 +1647,7 @@ def query_spec_context(
     include_bodies: bool = False,
     config: Optional[ProjectConfig] = None,
 ) -> Dict[str, Any]:
-    """Return the minimal SDID subgraph relevant to one or more file paths or spec IDs.
-
-    Each target matches (in order): exact node ID, capability ID, decision ID, hazard ID, or a
-    repo-relative/in-repo path matched against node `module_globs`, capability path,
-    decision path, hazard path, schema path, or contract path. Fails closed on unknown targets,
-    path escapes, or invalid spec state.
-    """
+    """Return the minimal SDID subgraph relevant to one or more file paths or spec IDs."""
     root = Path(repo_root).resolve()
     cfg = config if config is not None else load_config(root)
     eff_spec_dir = spec_dir if spec_dir is not None else cfg.spec.spec_dir
@@ -2532,352 +1674,12 @@ def query_spec_context(
             "errors": validated["errors"],
             "spec_dir": validated["spec_dir"],
         }
-
-    nodes = validated["nodes"]
-    caps = validated["capabilities"]
-    decs = validated["decisions"]
-    hazards = validated.get("hazards") or {}
-    schemas = validated["schemas"]
-    contracts = set(validated["contracts"])
-
-    caps_by_path = {c["path"]: cid for cid, c in caps.items()}
-    decs_by_path = {d["path"]: did for did, d in decs.items()}
-    hazards_by_path = {h["path"]: hid for hid, h in hazards.items()}
-
-    matched_node_ids: Set[str] = set()
-    matched_cap_ids: Set[str] = set()
-    matched_dec_ids: Set[str] = set()
-    matched_haz_ids: Set[str] = set()
-    resolved_targets: List[Dict[str, Any]] = []
-    errors: List[str] = []
-
-    for raw_target in targets:
-        target = str(raw_target).strip()
-        if not target:
-            errors.append("[ContextQuery] Empty --context-for target")
-            continue
-
-        if target in nodes:
-            matched_node_ids.add(target)
-            matched_cap_ids.update(nodes[target]["capabilities"])
-            resolved_targets.append({"target": target, "matched_by": "node_id", "matches": [target]})
-            continue
-        if target in caps:
-            matched_cap_ids.add(target)
-            matched_node_ids.add(caps[target]["owner_node"])
-            resolved_targets.append({"target": target, "matched_by": "capability_id", "matches": [target]})
-            continue
-        if target in decs:
-            matched_dec_ids.add(target)
-            for cid in decs[target]["capabilities"]:
-                matched_cap_ids.add(cid)
-                if cid in caps:
-                    matched_node_ids.add(caps[cid]["owner_node"])
-            resolved_targets.append({"target": target, "matched_by": "decision_id", "matches": [target]})
-            continue
-        if target in hazards:
-            matched_haz_ids.add(target)
-            matched_node_ids.update(hazards[target]["affected_nodes"])
-            matched_cap_ids.update(hazards[target]["capabilities"])
-            matched_dec_ids.update(hazards[target]["mitigated_by_decisions"])
-            resolved_targets.append({"target": target, "matched_by": "hazard_id", "matches": [target]})
-            continue
-
-        try:
-            rel_posix = _resolve_context_target_path(target, root)
-        except SpecGuardError as exc:
-            errors.append(f"[ContextQuery] {exc}")
-            continue
-
-        path_matched = False
-        glob_hits = sorted(
-            nid
-            for nid, node in nodes.items()
-            if any(match_module_glob(rel_posix, g) for g in (node.get("module_globs") or ()))
-        )
-        if glob_hits:
-            path_matched = True
-            for nid in glob_hits:
-                matched_node_ids.add(nid)
-                matched_cap_ids.update(nodes[nid]["capabilities"])
-            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "module_glob", "matches": glob_hits})
-
-        if rel_posix in caps_by_path:
-            path_matched = True
-            cid = caps_by_path[rel_posix]
-            matched_cap_ids.add(cid)
-            matched_node_ids.add(caps[cid]["owner_node"])
-            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "capability_path", "matches": [cid]})
-
-        if rel_posix in decs_by_path:
-            path_matched = True
-            did = decs_by_path[rel_posix]
-            matched_dec_ids.add(did)
-            for cid in decs[did]["capabilities"]:
-                matched_cap_ids.add(cid)
-                if cid in caps:
-                    matched_node_ids.add(caps[cid]["owner_node"])
-            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "decision_path", "matches": [did]})
-
-        if rel_posix in hazards_by_path:
-            path_matched = True
-            hid = hazards_by_path[rel_posix]
-            matched_haz_ids.add(hid)
-            matched_node_ids.update(hazards[hid]["affected_nodes"])
-            matched_cap_ids.update(hazards[hid]["capabilities"])
-            matched_dec_ids.update(hazards[hid]["mitigated_by_decisions"])
-            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "hazard_path", "matches": [hid]})
-
-        if rel_posix in schemas:
-            path_matched = True
-            ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["schemas"])
-            for cid in ref_caps:
-                matched_cap_ids.add(cid)
-                matched_node_ids.add(caps[cid]["owner_node"])
-            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "schema_path", "matches": ref_caps})
-
-        if rel_posix in contracts:
-            path_matched = True
-            ref_caps = sorted(cid for cid, cap in caps.items() if rel_posix in cap["contracts"])
-            for cid in ref_caps:
-                matched_cap_ids.add(cid)
-                matched_node_ids.add(caps[cid]["owner_node"])
-            resolved_targets.append({"target": target, "normalized": rel_posix, "matched_by": "contract_path", "matches": ref_caps})
-
-        if not path_matched:
-            errors.append(
-                f"[ContextQuery] Target {raw_target!r} matched 0 nodes, capabilities, decisions, "
-                f"hazards, schemas, or contracts in {validated['spec_dir']}"
-            )
-
-    if errors:
-        return {
-            "ok": False,
-            "errors": errors,
-            "spec_dir": validated["spec_dir"],
-            "targets": resolved_targets,
-        }
-
-    # Expand decisions, schemas, and contracts strictly from the matched capabilities
-    matched_schema_paths: Set[str] = set()
-    matched_contract_paths: Set[str] = set()
-    for cid in sorted(matched_cap_ids):
-        cap = caps.get(cid)
-        if not cap:
-            continue
-        matched_dec_ids.update(cap["decisions"])
-        matched_schema_paths.update(cap["schemas"])
-        matched_contract_paths.update(cap["contracts"])
-
-    # Automatically inject all hazards linked to matched nodes or capabilities
-    for hid, haz in hazards.items():
-        if (set(haz["affected_nodes"]) & matched_node_ids) or (set(haz["capabilities"]) & matched_cap_ids):
-            matched_haz_ids.add(hid)
-    for hid in sorted(matched_haz_ids):
-        if hid in hazards:
-            matched_contract_paths.update(hazards[hid]["mitigating_contracts"])
-
-    # Also keep directly queried schema/contract paths even if unreferenced by any capability
-    for entry in resolved_targets:
-        if entry["matched_by"] == "schema_path":
-            matched_schema_paths.add(entry["normalized"])
-        elif entry["matched_by"] == "contract_path":
-            matched_contract_paths.add(entry["normalized"])
-
-    # Neighbor topology around matched nodes
-    depends_on_ids: Set[str] = set()
-    dependent_ids: Set[str] = set()
-    forbidden_ids: Set[str] = set()
-    forbidden_by_ids: Set[str] = set()
-
-    for nid in matched_node_ids:
-        node = nodes[nid]
-        depends_on_ids.update(dep for dep in node["depends_on"] if dep not in matched_node_ids)
-        forbidden_ids.update(fdep for fdep in node["forbidden_deps"] if fdep in nodes)
-    for other_id, other_node in nodes.items():
-        if other_id not in matched_node_ids and any(dep in matched_node_ids for dep in other_node["depends_on"]):
-            dependent_ids.add(other_id)
-        if any(fdep in matched_node_ids for fdep in other_node["forbidden_deps"]):
-            forbidden_by_ids.add(other_id)
-
-    cap_list: List[Dict[str, Any]] = []
-    for cid in sorted(matched_cap_ids):
-        if cid not in caps:
-            continue
-        c_copy = dict(caps[cid])
-        if include_bodies:
-            c_path = resolve_inside_root(c_copy["path"], root, field="capability_path", source="ContextQuery")
-            c_copy["body"] = parse_yaml_subset_frontmatter(
-                c_path.read_text(encoding="utf-8"), source=c_copy["path"]
-            ).body.strip()
-        cap_list.append(c_copy)
-
-    dec_list: List[Dict[str, Any]] = []
-    for did in sorted(matched_dec_ids):
-        if did not in decs:
-            continue
-        d_copy = dict(decs[did])
-        if include_bodies:
-            d_path = resolve_inside_root(d_copy["path"], root, field="decision_path", source="ContextQuery")
-            d_copy["body"] = parse_yaml_subset_frontmatter(
-                d_path.read_text(encoding="utf-8"), source=d_copy["path"]
-            ).body.strip()
-        dec_list.append(d_copy)
-
-    anti_specs: List[Dict[str, str]] = []
-    for d_item in dec_list:
-        for anti in d_item["anti_specs"]:
-            anti_specs.append({"decision_id": d_item["id"], "status": d_item["status"], "anti_spec": anti})
-    anti_specs.sort(key=lambda item: (item["decision_id"], item["anti_spec"]))
-
-    pending_slice = [
-        dict(item)
-        for item in (validated.get("pending_decisions") or ())
-        if item["decision_id"] in matched_dec_ids
-    ]
-
-    haz_list: List[Dict[str, Any]] = []
-    for hid in sorted(
-        matched_haz_ids,
-        key=lambda h: (_HAZARD_SEVERITY_ORDER.get(hazards[h]["severity"], 99), h) if h in hazards else (99, h),
-    ):
-        if hid not in hazards:
-            continue
-        h_copy = dict(hazards[hid])
-        if include_bodies:
-            h_path = resolve_inside_root(h_copy["path"], root, field="hazard_path", source="ContextQuery")
-            h_copy["body"] = parse_yaml_subset_frontmatter(
-                h_path.read_text(encoding="utf-8"), source=h_copy["path"]
-            ).body.strip()
-        haz_list.append(h_copy)
-
-    return {
-        "ok": True,
-        "errors": [],
-        "spec_dir": validated["spec_dir"],
-        "targets": resolved_targets,
-        "nodes": [dict(nodes[nid]) for nid in sorted(matched_node_ids)],
-        "neighbors": {
-            "depends_on": [_compact_node_summary(nodes[nid]) for nid in sorted(depends_on_ids)],
-            "dependent_nodes": [_compact_node_summary(nodes[nid]) for nid in sorted(dependent_ids)],
-            "forbidden_deps": [_compact_node_summary(nodes[nid]) for nid in sorted(forbidden_ids)],
-            "forbidden_by": [_compact_node_summary(nodes[nid]) for nid in sorted(forbidden_by_ids)],
-        },
-        "capabilities": cap_list,
-        "decisions": dec_list,
-        "hazards": haz_list,
-        "schemas": [dict(schemas[sp]) for sp in sorted(matched_schema_paths) if sp in schemas],
-        "contracts": sorted(matched_contract_paths),
-        "anti_specs": anti_specs,
-        "pending_decisions": pending_slice,
-    }
-
-
-def render_context_markdown(ctx: Mapping[str, Any]) -> str:
-    """Render a compact, agent-friendly Markdown summary of a `query_spec_context()` slice."""
-    target_labels = ", ".join(t["target"] for t in ctx.get("targets", ()))
-    lines: List[str] = [f"# SDID Context Slice ({target_labels})", ""]
-
-    nodes = list(ctx.get("nodes") or ())
-    neighbors = ctx.get("neighbors") or {}
-    lines.append("## Nodes")
-    if not nodes:
-        lines.append("- None")
-    for node in nodes:
-        globs = ", ".join(node.get("module_globs") or ()) or "-"
-        lines.append(f"- `{node['id']}` (`{node['tier']}`) — {node['purpose']} (globs: `{globs}`)")
-
-    for label, key in (
-        ("Depends On", "depends_on"),
-        ("Dependent Nodes", "dependent_nodes"),
-        ("Forbidden Deps (Do Not Import)", "forbidden_deps"),
-        ("Forbidden By", "forbidden_by"),
-    ):
-        items = list(neighbors.get(key) or ())
-        if items:
-            formatted = ", ".join(
-                f"`{it['id']}`" + (f" (`{', '.join(it['module_globs'])}`)" if it.get("module_globs") else "")
-                for it in items
-            )
-            lines.append(f"- **{label}:** {formatted}")
-
-    lines.extend(["", "## Capabilities"])
-    caps = list(ctx.get("capabilities") or ())
-    if not caps:
-        lines.append("- None")
-    for cap in caps:
-        lines.append(
-            f"- `{cap['id']}` (`{cap['status']}`) — {cap['title']} (`{cap['path']}`)"
-        )
-        if cap.get("schemas"):
-            lines.append(f"  - schemas: {', '.join(f'`{s}`' for s in cap['schemas'])}")
-        if cap.get("contracts"):
-            lines.append(f"  - contracts: {', '.join(f'`{c}`' for c in cap['contracts'])}")
-        if cap.get("body"):
-            lines.extend(["", cap["body"], ""])
-
-    lines.extend(["", "## Decisions"])
-    decs = list(ctx.get("decisions") or ())
-    if not decs:
-        lines.append("- None")
-    for dec in decs:
-        lines.append(f"- `{dec['id']}` (`{dec['status']}`) — {dec['title']} (`{dec['path']}`)")
-        if dec.get("reopen_triggers"):
-            lines.append(f"  - reopen_triggers: {'; '.join(dec['reopen_triggers'])}")
-        if dec.get("evidence_refs"):
-            lines.append(f"  - evidence_refs: {', '.join(dec['evidence_refs'])}")
-        if dec.get("body"):
-            lines.extend(["", dec["body"], ""])
-
-    lines.extend(["", "## Anti-Specs (Do Not Rebuild)"])
-    antis = list(ctx.get("anti_specs") or ())
-    if not antis:
-        lines.append("- None")
-    for anti in antis:
-        lines.append(f"- `{anti['decision_id']}` (`{anti['status']}`): {anti['anti_spec']}")
-
-    lines.extend(["", "## Pending Decisions & Open Questions"])
-    pend = list(ctx.get("pending_decisions") or ())
-    if not pend:
-        lines.append("- None")
-    for item in pend:
-        ti = f" [tracking_issue: {item['tracking_issue']}]" if item.get("tracking_issue") else ""
-        lines.append(
-            f"- `{item['decision_id']}` ({item['kind']}:{item['item_id']}) "
-            f"[blocking_for={item['blocking_for']}] {item['summary']} "
-            f"| default_in_code: {item['default_in_code']} "
-            f"| options: {'; '.join(item['options'])}{ti}"
-        )
-
-    hazards = list(ctx.get("hazards") or ())
-    if hazards:
-        lines.extend(["", "## Hazards (FMEA — Do Not Reintroduce)"])
-        for haz in hazards:
-            lines.append(
-                f"- `{haz['id']}` (`{haz['severity']}`, `{haz['status']}`) — {haz['title']} (`{haz['path']}`)"
-            )
-            if haz.get("mitigated_by_decisions"):
-                lines.append(f"  - mitigated_by_decisions: {', '.join(haz['mitigated_by_decisions'])}")
-            if haz.get("verification_tests"):
-                lines.append(f"  - verification_tests: {', '.join(haz['verification_tests'])}")
-            if haz.get("reopen_triggers"):
-                lines.append(f"  - reopen_triggers: {'; '.join(haz['reopen_triggers'])}")
-            if haz.get("tracking_issues"):
-                lines.append(f"  - tracking_issues: {', '.join(haz['tracking_issues'])}")
-            if haz.get("body"):
-                lines.extend(["", haz["body"], ""])
-
-    schemas = list(ctx.get("schemas") or ())
-    contracts = list(ctx.get("contracts") or ())
-    if schemas or contracts:
-        lines.extend(["", "## Schemas & Contracts"])
-        for sch in schemas:
-            lines.append(f"- Schema `{sch['path']}` ({sch['title']}, `{sch['type']}`)")
-        for ctr in contracts:
-            lines.append(f"- Contract `{ctr}`")
-
-    return "\n".join(lines)
-
+    return build_spec_context_from_validated(
+        root,
+        targets,
+        validated,
+        include_bodies=include_bodies,
+    )
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="rule0 Spec-Driven Iterative Development (SDID) Guard & Index Compiler")
@@ -3091,6 +1893,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.json:
                 json_payload["blocking_decisions"] = {
                     "ok": res["ok"] and not blockers,
+                    "errors": res["errors"],
                     "blocking_for": target,
                     "count": len(blockers),
                     "items": blockers,

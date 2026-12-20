@@ -30,10 +30,11 @@ def audit_repo(repo_root: Path, config: Any) -> List[str]:
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=15.0,
             )
             if st_ro.stdout.strip():
                 violations.append(f"[ReadonlyViolation] vendor_readonly/ modified:\n{st_ro.stdout.strip()}")
-        except (OSError, subprocess.CalledProcessError) as exc:
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             violations.append(f"[ReadonlyCheckFail] Could not verify vendor_readonly/: {exc}")
 
     ledger_jsonl = root / "experiments" / "ledger.jsonl"

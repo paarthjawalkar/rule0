@@ -30,9 +30,14 @@ if __package__ in (None, ""):
 
 from rule0.config import ProjectConfig, load_config
 
-_MAIN_MERGE_SUBJECT_RE = re.compile(
-    r"^Merge (?:remote-tracking branch 'origin/(?:main|master)'|branch '(?:main|master)'|origin/(?:main|master))\b"
-)
+def _is_default_branch_merge_subject(subject: str, default_ref: str) -> bool:
+    names = {"main", "master"}
+    clean_default = default_ref.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
+    if clean_default:
+        names.add(clean_default)
+    alt = "|".join(re.escape(n) for n in sorted(names))
+    pat = rf"^Merge (?:remote-tracking branch 'origin/(?:{alt})'|branch '(?:{alt})'|origin/(?:{alt}))\b"
+    return bool(re.match(pat, subject))
 _PYTEST_SUMMARY_COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|skipped|errors?|xfailed|xpassed)\b")
 
 
@@ -60,6 +65,8 @@ def default_command_runner(
     cmd: Sequence[str],
     cwd: Path,
     env: Optional[Dict[str, str]] = None,
+    *,
+    timeout: float = 600.0,
 ) -> CommandResult:
     """Execute a subprocess command without shell interpolation and capture output."""
     merged_env = os.environ.copy()
@@ -73,6 +80,7 @@ def default_command_runner(
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise TrainSweepError(f"Failed to execute {' '.join(cmd)}: {exc}") from exc
@@ -108,6 +116,7 @@ def _validate_inputs(
     *,
     push: bool,
     dry_run: bool,
+    default_branch: Optional[str] = None,
 ) -> Tuple[List[int], str, List[str]]:
     clean_prs: List[int] = []
     for raw_pr in prs:
@@ -120,8 +129,13 @@ def _validate_inputs(
         raise TrainSweepError("At least one PR number is required via --prs.")
 
     clean_base = str(base or "").strip().removeprefix("refs/heads/")
-    if not clean_base or clean_base.startswith("origin/") or clean_base in ("main", "master"):
-        raise TrainSweepError(f"--base must be a non-main local integration branch name (got {base!r}).")
+    protected_bases = {"main", "master"}
+    if default_branch and default_branch.strip():
+        clean_default = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
+        if clean_default:
+            protected_bases.add(clean_default)
+    if not clean_base or clean_base.startswith("origin/") or clean_base in protected_bases:
+        raise TrainSweepError(f"--base must be a non-default local integration branch name (got {base!r}).")
 
     if int(xdist_workers) < 0:
         raise TrainSweepError(f"--xdist-workers must be >= 0 (got {xdist_workers}).")
@@ -145,15 +159,30 @@ def _validate_inputs(
     return clean_prs, clean_base, clean_issues
 
 
-def _resolve_origin_default_ref(runner: CommandRunner, repo_dir: Path) -> str:
+def _resolve_origin_default_ref(
+    runner: CommandRunner,
+    repo_dir: Path,
+    *,
+    default_branch: Optional[str] = None,
+) -> str:
+    candidates: List[str] = []
+    if default_branch and default_branch.strip():
+        clean = default_branch.strip().removeprefix("origin/").removeprefix("refs/heads/").strip()
+        if clean:
+            candidates.append(f"origin/{clean}")
     sym = runner(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repo_dir, None)
     if sym.returncode == 0 and sym.stdout.strip().startswith("origin/"):
-        return sym.stdout.strip()
-    for cand in ("origin/main", "origin/master"):
+        ref = sym.stdout.strip()
+        if ref not in candidates:
+            candidates.append(ref)
+    for fallback in ("origin/main", "origin/master"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for cand in candidates:
         chk = runner(["git", "rev-parse", "--verify", cand], repo_dir, None)
         if chk.returncode == 0:
             return cand
-    return "origin/main"
+    return candidates[0]
 
 
 def _ensure_clean_tree(runner: CommandRunner, repo_dir: Path) -> None:
@@ -178,7 +207,7 @@ def _count_prs_ahead_of_main(
         repo_dir,
     )
     subjects = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    return sum(1 for subj in subjects if not _MAIN_MERGE_SUBJECT_RE.match(subj))
+    return sum(1 for subj in subjects if not _is_default_branch_merge_subject(subj, default_ref))
 
 
 def _collect_conflicts_and_abort(runner: CommandRunner, repo_dir: Path) -> List[str]:
@@ -206,9 +235,10 @@ def _sync_origin_and_check_drift(
     *,
     dry_run: bool,
     merge_main: bool,
+    default_branch: Optional[str] = None,
 ) -> Dict[str, Any]:
     _run_checked(runner, ["git", "fetch", "origin", "--prune"], repo_dir)
-    default_ref = _resolve_origin_default_ref(runner, repo_dir)
+    default_ref = _resolve_origin_default_ref(runner, repo_dir, default_branch=default_branch)
     _run_checked(runner, ["git", "rev-parse", "--verify", default_ref], repo_dir)
     origin_base = f"origin/{base}"
     pre_sweep_sha = _run_checked(runner, ["git", "rev-parse", "--verify", origin_base], repo_dir).stdout.strip()
@@ -271,11 +301,17 @@ def _retarget_and_merge_pr(
     base: str,
     python_exe: str,
     queue_script: Optional[Path],
+    *,
+    pr_refspec_template: str = "pull/{pr}/head",
+    config_path: Optional[Path] = None,
 ) -> str:
     if queue_script is not None and queue_script.is_file():
+        retarget_cmd = [python_exe, str(queue_script), "retarget-pr", str(pr), "--base", base]
+        if config_path is not None:
+            retarget_cmd.extend(["--config", str(config_path)])
         _run_checked(
             runner,
-            [python_exe, str(queue_script), "retarget-pr", str(pr), "--base", base],
+            retarget_cmd,
             repo_dir,
             details={"failed_pr": pr, "stage": "retarget-pr"},
         )
@@ -284,9 +320,10 @@ def _retarget_and_merge_pr(
     if runner(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{pr_branch}"], repo_dir, None).returncode == 0:
         _run_checked(runner, ["git", "branch", "-D", pr_branch], repo_dir)
 
+    remote_ref = pr_refspec_template.format(pr=pr)
     _run_checked(
         runner,
-        ["git", "fetch", "origin", f"pull/{pr}/head:{pr_branch}"],
+        ["git", "fetch", "origin", f"{remote_ref}:{pr_branch}"],
         repo_dir,
         details={"failed_pr": pr, "stage": "fetch-pr"},
     )
@@ -341,6 +378,8 @@ def _run_validation_suite(
 
     rule0_script = _resolve_helper_script(repo_dir, tcfg.guard_script, "guard.py")
     rule0_cmd = [python_exe, str(rule0_script), "--repo-root", str(repo_dir), "--check", "--no-cache"]
+    if cfg.config_path is not None:
+        rule0_cmd.extend(["--config", str(cfg.config_path)])
     rule0_res = runner(rule0_cmd, repo_dir, None)
     if rule0_res.returncode != 0:
         raise TrainSweepError(
@@ -426,7 +465,14 @@ def run_sweep(
     eff_drift = drift_cap_prs if drift_cap_prs is not None else cfg.train.drift_cap_prs
 
     clean_prs, clean_base, clean_issues = _validate_inputs(
-        prs, eff_base, eff_xdist, eff_drift, mark_integrated, push=push, dry_run=dry_run
+        prs,
+        eff_base,
+        eff_xdist,
+        eff_drift,
+        mark_integrated,
+        push=push,
+        dry_run=dry_run,
+        default_branch=cfg.worktree.default_branch,
     )
     py = python_exe or sys.executable
     queue_script = None if skip_retarget else _resolve_helper_script(
@@ -435,7 +481,12 @@ def run_sweep(
 
     _ensure_clean_tree(runner, resolved_repo)
     sync_info = _sync_origin_and_check_drift(
-        runner, resolved_repo, clean_base, dry_run=dry_run, merge_main=merge_main
+        runner,
+        resolved_repo,
+        clean_base,
+        dry_run=dry_run,
+        merge_main=merge_main,
+        default_branch=cfg.worktree.default_branch,
     )
     pre_sweep_sha = str(sync_info["pre_sweep_sha"])
     prs_ahead_before = int(sync_info["prs_ahead_before"])
@@ -463,7 +514,16 @@ def run_sweep(
     train_sha = pre_sweep_sha
     try:
         for pr in clean_prs:
-            train_sha = _retarget_and_merge_pr(runner, resolved_repo, pr, clean_base, py, queue_script)
+            train_sha = _retarget_and_merge_pr(
+                runner,
+                resolved_repo,
+                pr,
+                clean_base,
+                py,
+                queue_script,
+                pr_refspec_template=cfg.train.pr_refspec_template,
+                config_path=cfg.config_path,
+            )
             merged_prs.append(pr)
         rule0_ok, pytest_summary = _run_validation_suite(
             runner, resolved_repo, py, cfg, tests, int(eff_xdist), skip_full_tests
@@ -477,7 +537,7 @@ def run_sweep(
         details["rolled_back_to"] = pre_sweep_sha if rolled_back else None
         raise TrainSweepError(str(exc), details=details) from exc
 
-    default_ref = _resolve_origin_default_ref(runner, resolved_repo)
+    default_ref = _resolve_origin_default_ref(runner, resolved_repo, default_branch=cfg.worktree.default_branch)
     prs_ahead_of_main = _count_prs_ahead_of_main(runner, resolved_repo, "HEAD", default_ref=default_ref)
     pushed = False
     if push:
@@ -503,6 +563,8 @@ def run_sweep(
             cmd.extend(["--pr", str(merged_prs[0])])
         else:
             cmd.extend(["--summary", "Swept PRs: " + ", ".join(f"#{p}" for p in merged_prs)])
+        if cfg.config_path is not None:
+            cmd.extend(["--config", str(cfg.config_path)])
         res = _run_checked(runner, cmd, resolved_repo, details={"stage": "mark-integrated"})
         payload = json.loads(res.stdout or "{}")
         unlocked_issues = [x for x in (payload.get("newly_unblocked_on_train") or []) if isinstance(x, dict)]

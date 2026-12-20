@@ -34,8 +34,9 @@ def default_bd_runner(cmd: Sequence[str], cwd: Path) -> str:
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=30.0,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"Failed executing `{' '.join(cmd)}`: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()

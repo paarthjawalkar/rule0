@@ -982,6 +982,33 @@ class TestReferenceTrackerTemplates(unittest.TestCase):
         self.assertEqual(res["created"], ["blocked"])
         self.assertTrue(any("page=2" in url for _, url in calls))
 
+    def test_targets_overlap_glob_boundary_and_newly_unblocked_uses_number_not_db_id(self) -> None:
+        from rule0.queue import _compute_newly_unblocked_on_train, targets_overlap
+
+        self.assertFalse(targets_overlap("src/foo/**", "src/foobar/x.py"))
+        self.assertTrue(targets_overlap("src/foo/**", "src/foo/x.py"))
+
+        class _FakeTracker:
+            def list_open_issues(self):
+                return [
+                    {"id": 200001, "number": 10, "state": "open", "title": "A", "labels": [], "blocked_by": []},
+                    {"id": 200002, "number": 11, "state": "open", "title": "B", "labels": [], "blocked_by": []},
+                    {
+                        "id": 200003,
+                        "number": 12,
+                        "state": "open",
+                        "title": "C",
+                        "labels": [],
+                        "blocked_by": ["10", "11"],
+                    },
+                ]
+
+        # #11 is still open and NOT integrated, so #12 MUST NOT be reported unlocked
+        self.assertEqual(_compute_newly_unblocked_on_train(_FakeTracker(), {"10"}), [])
+        # Once both #10 and #11 are integrated, #12 IS unlocked
+        unlocked = _compute_newly_unblocked_on_train(_FakeTracker(), {"10", "11"})
+        self.assertEqual([u["number"] for u in unlocked], [12])
+
 
 if __name__ == "__main__":
     unittest.main()

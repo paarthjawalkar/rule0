@@ -22,9 +22,26 @@ Every `.agents/rule0.json` section and CLI in `rule0/` is independent — adopt 
 
 Any single CLI (`guard.py`, `spec.py`, `ledger.py`, `queue.py`) also runs standalone.
 
+### What's in `rule0/` (by Level)
+
+| Level | Module | Purpose |
+| :--- | :--- | :--- |
+| **Level 1** | `config.py` | Fail-closed `.agents/rule0.json` loader & schema contract |
+| **Level 1** | `hook_python.py` | Python 3.9 → 3.12 re-exec bootstrap for hook environments |
+| **Level 1** | `guard.py` | AST/diff Rule 0 guard, air-gap, brownfield ratchets, `--baseline-report`, `--advise` |
+| **Level 1** | `test_audit.py` | Unit-test timing budgets, JUnit XML ingestion, baseline ratchet, static anti-patterns |
+| **Level 2** | `spec.py` | SDID 5-layer + optional Layer 6 (`HAZ-*`) validator, compiler, `--context-for` |
+| **Level 2** | `ledger.py` | Append-only JSONL experiment ledger, P/R/F1 guard, SHA-256 checkpoint vault |
+| **Level 2** | `split_audit.py` | Train/eval split-leakage auditor (content hash, group key, perceptual hash) |
+| **Level 3** | `tracker.py` | Normalized `IssueRecord` & `IssueTrackerBackend` protocol (`github`, `local`, `custom`) |
+| **Level 3** | `queue.py` | Multi-worker issue queue, file-overlap locking, `blocked_by` DAG enforcement |
+| **Level 3** | `train.py` | Rolling `--no-ff` PR/MR integration train sweep with drift cap & rollback |
+| **Level 3** | `worktree.py` | Dry-run-first, symlink/junction-safe Git worktree cleanup |
+| **Level 3** | `bootstrap.py` | Optional `SessionStart` worktree status emitter & opt-in safe sync |
+
 ## Getting Started (For Humans & AI Agents)
 
-Works out of the box with **Antigravity, Claude Code, OpenAI Codex, Devin, Cursor, Windsurf, Copilot, or plain CLI**.
+**Harness Support:** All core CLIs, standards, Open Agent Skills, Git hooks, and CI workflows are harness-agnostic and work with **Antigravity, Claude Code, OpenAI Codex, Devin, Cursor, Windsurf, Copilot, or plain CLI**. `rule0` is primarily developed and tested in **Antigravity**, which currently ships the only first-party native lifecycle-hook adapter (`adapters/antigravity/`); PRs adding native hook adapters for other harnesses are welcome.
 
 ### Option A — One-Prompt Agent Onboarding (Recommended)
 
