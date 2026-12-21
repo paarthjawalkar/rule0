@@ -1834,6 +1834,45 @@ class TestSpecGuard(unittest.TestCase):
             self.assertTrue(any("empty_reason.py" in v for v in viols), viols)
             self.assertFalse(any("with_reason.py" in v for v in viols), viols)
 
+    def test_verify_ledger_respects_check_prf1_consistency_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = _write_valid_spec_fixture(root, with_ledger=False)
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            ledger.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "run_id": "run-watchdog-01",
+                                "status": "promoted",
+                                "metrics": {"precision": 0.9, "recall": 0.9, "f1": 0.2},
+                            }
+                        ),
+                        json.dumps({"run_id": "run-median-deadend", "status": "rejected_dead_end"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / ".agents").mkdir(exist_ok=True)
+            # Default (true) fails closed on mismatched P/R/F1
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "ledger": {"check_prf1_consistency": True}}),
+                encoding="utf-8",
+            )
+            res_on = validate_spec(root, ledger_path=ledger)
+            self.assertFalse(res_on["ok"])
+            self.assertTrue(any("LedgerPrecisionRecallF1Mismatch" in e for e in res_on["errors"]), res_on["errors"])
+
+            # Opting out (false) skips P/R/F1 harmonic-mean check cleanly
+            (root / ".agents" / "rule0.json").write_text(
+                json.dumps({"schema_version": "1.0", "ledger": {"check_prf1_consistency": False}}),
+                encoding="utf-8",
+            )
+            res_off = validate_spec(root, ledger_path=ledger)
+            self.assertTrue(res_off["ok"], res_off["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -914,7 +914,12 @@ def _resolve_ledger_paths(
     return resolved_files
 
 
-def _load_ledger_outcomes(ledger_files: Sequence[Path], errors: List[str]) -> Dict[str, Set[str]]:
+def _load_ledger_outcomes(
+    ledger_files: Sequence[Path],
+    errors: List[str],
+    *,
+    check_prf1: bool = True,
+) -> Dict[str, Set[str]]:
     from rule0.ledger import check_metrics_prf1_consistency, load_ledger_entries
 
     outcomes: Dict[str, Set[str]] = {}
@@ -933,13 +938,14 @@ def _load_ledger_outcomes(ledger_files: Sequence[Path], errors: List[str]) -> Di
             bucket = outcomes.setdefault(rid, set())
             if out_val:
                 bucket.add(out_val)
-            errors.extend(
-                check_metrics_prf1_consistency(
-                    row.get("metrics"),
-                    run_id=rid,
-                    row_label=f"{lp.name} Row {idx} ({rid})",
+            if check_prf1:
+                errors.extend(
+                    check_metrics_prf1_consistency(
+                        row.get("metrics"),
+                        run_id=rid,
+                        row_label=f"{lp.name} Row {idx} ({rid})",
+                    )
                 )
-            )
     return outcomes
 
 
@@ -1237,7 +1243,9 @@ def validate_spec(
         errors=errors,
     )
     ledger_outcomes: Optional[Dict[str, Set[str]]] = (
-        _load_ledger_outcomes(ledger_files, errors) if ledger_files is not None else None
+        _load_ledger_outcomes(ledger_files, errors, check_prf1=cfg.ledger.check_prf1_consistency)
+        if ledger_files is not None
+        else None
     )
 
     nodes_by_id = _validate_system_graph(spec_path, root, spec_rel, errors)
