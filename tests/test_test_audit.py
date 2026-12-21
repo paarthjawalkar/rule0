@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -260,8 +260,37 @@ class TestTestAudit(unittest.TestCase):
                 '<testsuite name="s" time="0.2"><testcase classname="c" name="t_ok" time="0.2" /></testsuite>',
                 encoding="utf-8",
             )
-            with self.assertRaises(FileNotFoundError):
-                test_audit_main(["--repo-root", str(root), "--junit-xml", str(ok_xml), "--fail-on-budget"])
+            # A missing configured baseline is reported as a CLI error, not a traceback (issue #75)
+            stderr_buf = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr_buf):
+                rc_missing_baseline = test_audit_main(
+                    ["--repo-root", str(root), "--junit-xml", str(ok_xml), "--fail-on-budget"]
+                )
+            self.assertEqual(rc_missing_baseline, 1)
+            self.assertIn("ERROR:", stderr_buf.getvalue())
+            self.assertNotIn("Traceback", stderr_buf.getvalue())
+
+    def test_cli_reports_a_missing_test_dir_as_a_clean_error_not_a_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = test_audit_main(["--repo-root", str(root), "--check-static", "--json"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(out.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["repo_root"], str(root.resolve()))
+            self.assertIn("does not exist", payload["error"])
+            self.assertNotIn("Traceback", err.getvalue())
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = test_audit_main(["--repo-root", str(root), "--check-static"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertTrue(err.getvalue().startswith("ERROR: "), err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
 
     def test_static_scan_catches_aliased_subprocess_imports_and_fixtures(self) -> None:
         with tempfile.TemporaryDirectory() as td:
