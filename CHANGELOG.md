@@ -2,7 +2,10 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
-r` and `ValueError` from the audit and reports them the way the CLI reports everything else: `{"ok": false, "repo_root": ..., "error": ...}` under `--json`, or `ERROR: <msg>` on stderr otherwise, exit code `1` and no traceback. The library functions (`audit_test_files_static()`, `run_unittest_timed()`, `parse_junit_xml()`, `load_timing_baseline()`) still raise, so a caller that wants the exception still gets it.
+## Unreleased
+
+- **`test_audit.py` CLI Reports a Missing Test Directory as a Clean Error (issue #75):**
+  - `main()` now catches `FileNotFoundError` and `ValueError` from the audit and reports them the way the CLI reports everything else: `{"ok": false, "repo_root": ..., "error": ...}` under `--json`, or `ERROR: <msg>` on stderr otherwise, exit code `1` and no traceback. The library functions (`audit_test_files_static()`, `run_unittest_timed()`, `parse_junit_xml()`, `load_timing_baseline()`) still raise, so a caller that wants the exception still gets it.
   - Updated the one existing assertion that expected `main()` to raise on a missing configured baseline, and added a test covering both output modes.
 
 ### Upgrade Notes
