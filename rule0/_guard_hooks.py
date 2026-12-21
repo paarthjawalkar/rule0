@@ -168,6 +168,23 @@ def _exe_stem(raw_token: str) -> str:
     return base[:-4] if base.endswith(".exe") else base
 
 
+def _parse_gh_pr_subcmd(tokens: Sequence[str]) -> Optional[Tuple[str, List[str]]]:
+    """Return ``(pr_subcmd, pr_args)`` for ``gh [<global flags>] pr <subcmd> ...``, or ``None``."""
+    gh_idx = 1
+    while gh_idx < len(tokens):
+        gtok = tokens[gh_idx]
+        if gtok in ("-R", "--repo", "--hostname") and gh_idx + 1 < len(tokens):
+            gh_idx += 2
+            continue
+        if gtok.startswith("-"):
+            gh_idx += 1
+            continue
+        break
+    if gh_idx + 1 >= len(tokens) or tokens[gh_idx] != "pr":
+        return None
+    return tokens[gh_idx + 1], list(tokens[gh_idx + 2 :])
+
+
 def _resolve_cmd_dir(base_dir: Path, raw_arg: str) -> Path:
     if _WIN_DRIVE_PREFIX_RE.match(raw_arg) or raw_arg.startswith(("/", "\\")):
         cand = Path(raw_arg)
@@ -385,20 +402,10 @@ def check_pr_integration_command_guard(
             continue
 
         if exe == "gh":
-            gh_idx = 1
-            while gh_idx < len(tokens):
-                gtok = tokens[gh_idx]
-                if gtok in ("-R", "--repo", "--hostname") and gh_idx + 1 < len(tokens):
-                    gh_idx += 2
-                    continue
-                if gtok.startswith("-"):
-                    gh_idx += 1
-                    continue
-                break
-            if gh_idx + 1 >= len(tokens) or tokens[gh_idx] != "pr":
+            parsed_gh = _parse_gh_pr_subcmd(tokens)
+            if parsed_gh is None:
                 continue
-            pr_subcmd = tokens[gh_idx + 1]
-            pr_args = tokens[gh_idx + 2 :]
+            pr_subcmd, pr_args = parsed_gh
             eff_br = inline_branches.get(cur_dir) or resolve_git_branch(cur_dir)
 
             if enforce_pr_integration and pr_subcmd == "merge":
@@ -551,7 +558,8 @@ def classify_diff_guard_mode(cmd_line: str, cmd_worktree: Path) -> Optional[str]
             elif subcmd == "merge" and not _is_ff_only_git_merge(sub_args):
                 saw_working_tree_release = True
         elif exe == "gh":
-            if "pr" in tokens and ("merge" in tokens or "create" in tokens):
+            parsed_gh = _parse_gh_pr_subcmd(tokens)
+            if parsed_gh is not None and parsed_gh[0] in ("merge", "create"):
                 saw_working_tree_release = True
     if saw_working_tree_release or saw_commit_all or saw_add_before_commit:
         return "working_tree"
@@ -632,9 +640,10 @@ def classify_release_cmd(
                         audit_root = seg_dir
                         locked_root = True
         elif exe == "gh":
-            if "pr" in tokens and ("merge" in tokens or "create" in tokens):
+            parsed_gh = _parse_gh_pr_subcmd(tokens)
+            if parsed_gh is not None and parsed_gh[0] in ("merge", "create"):
                 is_mutating = True
-                if "merge" in tokens:
+                if parsed_gh[0] == "merge":
                     force_full = True
 
     return is_mutating, force_full, audit_root

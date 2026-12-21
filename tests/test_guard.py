@@ -1715,6 +1715,32 @@ class TestRule0GuardDualProfile(unittest.TestCase):
             viols = audit_repo_rule0_invariants(root, use_cache=False)
             self.assertTrue(any("[LockedCheckpointIntegrity]" in v for v in viols), viols)
 
+    def test_gh_pr_subcmd_parsing_avoids_false_triggers_on_non_release_commands(self) -> None:
+        from rule0._guard_hooks import classify_diff_guard_mode
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for cmd in (
+                "gh pr list --search merge",
+                "gh pr comment 42 -b create",
+                "gh pr view 12",
+                "gh -R owner/repo pr list --state merged",
+            ):
+                is_mut, force_full, _ = classify_release_cmd(cmd, root, root)
+                self.assertFalse(is_mut, cmd)
+                self.assertFalse(force_full, cmd)
+                self.assertIsNone(classify_diff_guard_mode(cmd, root), cmd)
+
+            is_mut_m, force_full_m, _ = classify_release_cmd("gh -R owner/repo pr merge 42", root, root)
+            self.assertTrue(is_mut_m)
+            self.assertTrue(force_full_m)
+            self.assertEqual(classify_diff_guard_mode("gh -R owner/repo pr merge 42", root), "working_tree")
+
+            is_mut_c, force_full_c, _ = classify_release_cmd("gh pr create --title x", root, root)
+            self.assertTrue(is_mut_c)
+            self.assertFalse(force_full_c)
+            self.assertEqual(classify_diff_guard_mode("gh pr create --title x", root), "working_tree")
+
 
 if __name__ == "__main__":
     unittest.main()

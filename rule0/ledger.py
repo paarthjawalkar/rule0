@@ -627,10 +627,28 @@ def verify_locked_checkpoints(
         rid = str(lk.get("run_id") or "")
         if rid not in ledger_runs:
             issues.append(f"Lock {lid!r}: references missing run_id {rid!r}")
-        vault_dir = Path(vault_root).resolve() / lid
+        vault_root_res = Path(vault_root).resolve()
+        if not _LOCK_ID_RE.match(lid):
+            issues.append(f"Lock {lid!r}: invalid lock_id (must match {_LOCK_ID_RE.pattern})")
+            continue
+        vault_dir = (vault_root_res / lid).resolve()
+        try:
+            vault_dir.relative_to(vault_root_res)
+        except ValueError:
+            issues.append(f"Lock {lid!r}: vault_dir escapes vault_root {vault_root_res}")
+            continue
         if vault_dir.is_dir() or require_vault_files:
             for spec in (*lk.get("artifacts", ()), *lk.get("code_files", ())):
-                vfile = vault_dir / spec["vault_relpath"]
+                raw_vrel = str(spec["vault_relpath"]).replace("\\", "/").strip()
+                if not raw_vrel or Path(raw_vrel).is_absolute():
+                    issues.append(f"Lock {lid!r}: unsafe vault_relpath {raw_vrel!r}")
+                    continue
+                vfile = (vault_dir / raw_vrel).resolve()
+                try:
+                    vfile.relative_to(vault_dir)
+                except ValueError:
+                    issues.append(f"Lock {lid!r}: vault_relpath {raw_vrel!r} escapes vault_dir {vault_dir}")
+                    continue
                 if not vfile.is_file():
                     issues.append(f"Lock {lid!r}: missing vault file {vfile}")
                 elif compute_file_sha256(vfile) != spec["sha256"]:
@@ -825,8 +843,15 @@ def restore_locked_checkpoint(
     actual_hash = compute_canonical_json_sha256(_lock_payload_for_hash(entry))
     if not expected_hash or expected_hash != actual_hash:
         raise ValueError(f"Checkpoint lock {lock_id!r}: content_sha256 missing or mismatch (manifest tampered)")
+    if not _LOCK_ID_RE.match(lock_id):
+        raise ValueError(f"Invalid lock_id {lock_id!r}; must match {_LOCK_ID_RE.pattern}")
     root_res = Path(repo_root).resolve()
-    vault_dir = (Path(vault_root).resolve() / lock_id).resolve()
+    vault_root_res = Path(vault_root).resolve()
+    vault_dir = (vault_root_res / lock_id).resolve()
+    try:
+        vault_dir.relative_to(vault_root_res)
+    except ValueError as exc:
+        raise ValueError(f"lock_id {lock_id!r} escapes vault_root {vault_root_res}") from exc
     specs = list(entry.get("artifacts", ())) + (list(entry.get("code_files", ())) if restore_code else [])
     restored: List[str] = []
     for spec in specs:
@@ -883,12 +908,14 @@ def render_ledger_markdown(
             if flat_metrics
             else "-"
         )
-        git_info = row.get("git")
-        if isinstance(git_info, Mapping) and git_info.get("commit"):
-            dirty_suffix = " (dirty)" if git_info.get("dirty") else ""
-            git_str = f"`{str(git_info['commit'])[:10]}`{dirty_suffix}"
-        else:
-            git_str = "-"
+        raw_sha = str(row.get("git_commit_sha") or "").strip()
+        is_dirty = bool(row.get("git_tree_dirty"))
+        if not raw_sha:
+            git_info = row.get("git")
+            if isinstance(git_info, Mapping) and git_info.get("commit"):
+                raw_sha = str(git_info["commit"]).strip()
+                is_dirty = bool(git_info.get("dirty"))
+        git_str = f"`{raw_sha[:10]}`{' (dirty)' if is_dirty else ''}" if raw_sha else "-"
         sa = row.get("split_audit")
         if isinstance(sa, Mapping):
             sa_str = "verified" if sa.get("zero_leakage_verified") else "failed"

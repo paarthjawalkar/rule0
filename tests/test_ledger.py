@@ -501,6 +501,22 @@ class TestLedgerCore(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((bench / "CLI_LEDGER.md").is_file())
 
+            # 4. render_ledger_markdown reads flat git_commit_sha / git_tree_dirty (matching collect_git_provenance)
+            md_flat = render_ledger_markdown(
+                [
+                    {"run_id": "r-clean", "status": "baseline", "git_commit_sha": "abcdef1234567890", "git_tree_dirty": False},
+                    {"run_id": "r-dirty", "status": "ablation", "git_commit_sha": "9999888877776666", "git_tree_dirty": True},
+                ]
+            )
+            self.assertIn("`abcdef1234`", md_flat)
+            self.assertNotIn("`abcdef1234` (dirty)", md_flat)
+            self.assertIn("`9999888877` (dirty)", md_flat)
+
+            # 5. verify_locked_checkpoints also confines vault_relpath inside vault_dir
+            v_res = verify_locked_checkpoints(bench, vault_root=vault, ledger_filename="ledger.jsonl", require_vault_files=True)
+            self.assertFalse(v_res["ok"])
+            self.assertTrue(any("escapes vault_dir" in m for m in v_res["issues"]), v_res["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()
