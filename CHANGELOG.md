@@ -2,6 +2,20 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+## 0.16.5 — Ledger Git Column Fix, Symmetric Vault Confinement, `spec.py` P/R/F1 Toggle & Shared `gh pr` Parser
+
+- **`render_ledger_markdown()` Git Provenance & Vault Confinement (`rule0/ledger.py` — closes #58):**
+  - Updated `render_ledger_markdown()` to read flat `git_commit_sha` / `git_tree_dirty` fields written by `collect_git_provenance()` (with fallback to nested `git.commit` / `git.dirty`).
+  - Applied strict `lock_id` (`_LOCK_ID_RE` + `relative_to(vault_root)`) and `vault_relpath` (`relative_to(vault_dir)`) confinement symmetrically in both `verify_locked_checkpoints()` and `restore_locked_checkpoint()`.
+- **`spec.py --verify-ledger` P/R/F1 Toggle Parity (`rule0/spec.py` — closes #59):**
+  - Threaded `check_prf1=cfg.ledger.check_prf1_consistency` into `_load_ledger_outcomes()` so `ledger.check_prf1_consistency: false` is respected consistently by both `guard.py` and `spec.py`.
+- **Shared `gh pr` Subcommand Parser (`rule0/_guard_hooks.py` — closes #60):**
+  - Extracted `_parse_gh_pr_subcmd()` and reused it across `check_pr_integration_command_guard()`, `classify_diff_guard_mode()`, and `classify_release_cmd()` so non-release commands like `gh pr list --search merge` and `gh pr comment 42 -b create` no longer false-trigger release/diff AST gates.
+
+### Upgrade Notes
+- **Drop-in backwards compatible** with `v0.16.4`.
+- **Bug fixes:** `render_ledger_markdown()` now displays real commit SHAs and `(dirty)` status; `verify_locked_checkpoints()` fails closed on invalid `lock_id` or escaping `vault_relpath`; `spec.py` honors `ledger.check_prf1_consistency: false`; and `PreToolUse` stops false-triggering on `gh pr list` / `comment` arguments containing words like `merge` or `create`.
+
 ## 0.16.4 — Vault Restore Hardening, Fail-Closed `queue_script`, `LEDGER.md` Renderer, Unused-Config Self-Check & AST Nits
 
 - **`restore_locked_checkpoint()` Integrity & Path Confinement (`rule0/ledger.py` — closes #54):**
