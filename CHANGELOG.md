@@ -2,6 +2,13 @@
 
 All notable changes to `rule0` are documented here. Consumer repositories should pin explicit tags or commit SHAs before upgrading.
 
+r` and `ValueError` from the audit and reports them the way the CLI reports everything else: `{"ok": false, "repo_root": ..., "error": ...}` under `--json`, or `ERROR: <msg>` on stderr otherwise, exit code `1` and no traceback. The library functions (`audit_test_files_static()`, `run_unittest_timed()`, `parse_junit_xml()`, `load_timing_baseline()`) still raise, so a caller that wants the exception still gets it.
+  - Updated the one existing assertion that expected `main()` to raise on a missing configured baseline, and added a test covering both output modes.
+
+### Upgrade Notes
+- **Drop-in backwards compatible** with `v0.16.7` for library callers.
+- **CLI output only:** a missing `tests/` directory, config or timing baseline now ends in exit code `1` with a one-line error (or a JSON object under `--json`) instead of a Python traceback. Nothing that parsed the successful output changes.
+
 ## 0.16.7 — Fix `[SpecForbiddenImport]` False Positives From Package `source_roots` & Stdlib Shadowing
 
 - **Guarded `source_roots` Import Probing (`rule0/_spec_analysis.py`, `spec/capabilities/CAP-003.md`, `tests/test_spec.py` — PR #66):**
